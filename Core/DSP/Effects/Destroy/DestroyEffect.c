@@ -211,7 +211,8 @@ static void destroy_processBody(void *rt_void, effect_io_t *io)
     /* Ducking runs in the mixer, before this insert (one block behind). */
     mixer_setDuck(DS_ROW(rt, DESTROY_PARAM_DUCK_SRC),
                   DS_ROW(rt, DESTROY_PARAM_DUCK_DEPTH),
-                  DS_ROW(rt, DESTROY_PARAM_DUCK_REL));
+                  DS_ROW(rt, DESTROY_PARAM_DUCK_REL),
+                  DS_ROW(rt, DESTROY_PARAM_DUCK_DRY));
     L = io->l;
     R = io->r;
     frames = io->frames;

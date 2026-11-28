@@ -11,7 +11,7 @@
 
 #include "EffectsManager.h"
 
-#define DESTROY_PARAM_COUNT 17u
+#define DESTROY_PARAM_COUNT 18u
 
 /* Append only; never renumber (FX lanes, automation ids, `.fx` keys). */
 typedef enum {
@@ -50,6 +50,9 @@ typedef enum {
     DESTROY_PARAM_DUCK_SRC,
     DESTROY_PARAM_DUCK_DEPTH,
     DESTROY_PARAM_DUCK_REL,
+    /* dry: how much of the dck voice goes around dst (0 all through it,
+     * 127 fully dry), added back to MAIN after the insert. */
+    DESTROY_PARAM_DUCK_DRY,
     DESTROY_PARAM_ENUM_COUNT
 } destroy_param_t;
 

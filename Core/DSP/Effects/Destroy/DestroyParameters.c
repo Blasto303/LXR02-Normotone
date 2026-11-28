@@ -50,6 +50,8 @@ const effect_param_descriptor_t destroy_descriptors[] = {
                EFFECT_FLAGS_IMAGE, EFFECT_MOD_0_127, 80u, 127u),
     EFFECT_ROW("dst_duck_rel", "Destroy", "DuckRel", "rel", DTYPE_0B127,
                EFFECT_FLAGS_IMAGE, EFFECT_MOD_0_127, 20u, 127u),
+    EFFECT_ROW("dst_duck_dry", "Destroy", "SrcDry", "dry", DTYPE_0B127,
+               EFFECT_FLAGS_IMAGE, EFFECT_MOD_0_127, 0u, 127u),
 };
 
 _Static_assert(sizeof(destroy_descriptors) / sizeof(destroy_descriptors[0]) ==
@@ -72,7 +74,7 @@ const effect_select_layout_t destroy_layout = {
         [3] = { { DESTROY_PARAM_CROSS, DESTROY_PARAM_CHAIN,
                   DESTROY_PARAM_DOOM, EFFECT_LANE_NONE },
                 { DESTROY_PARAM_DUCK_SRC, DESTROY_PARAM_DUCK_DEPTH,
-                  DESTROY_PARAM_DUCK_REL, EFFECT_LANE_NONE } },
+                  DESTROY_PARAM_DUCK_REL, DESTROY_PARAM_DUCK_DRY } },
     },
     .custom_row0 = { 0u, 0x01u, 0u, 0u, 0u, 0u, 0u, 0u },
     .home_sub_page = 1u,

@@ -48,6 +48,7 @@
 
 #include "mixer.h"
 #include "config.h"
+#include <string.h>
 #include "AudioCodecManager.h"
 #include "CymbalVoice.h"
 #include "DrumVoice.h"
@@ -976,12 +977,16 @@ static uint8_t mixer_duckValid;
 static float mixer_duckDepth;
 static float mixer_duckCoef = 0.9f;
 static float mixer_duckEnv;
+static float mixer_duckDry;
+static float mixer_dryLast;                 /* dry share of the last block */
+static sample_mx_t mixer_dryMain[2u * OUTPUT_DMA_SIZE];   /* interleaved */
 
-void mixer_setDuck(uint8_t src, uint8_t depth, uint8_t rel)
+void mixer_setDuck(uint8_t src, uint8_t depth, uint8_t rel, uint8_t dry)
 {
 	static uint8_t rel_last = 0xFFu;
 
 	mixer_duckSrc = (src <= 6u) ? src : 0u;
+	mixer_duckDry = (float)dry * (1.0f / 127.0f);
 	mixer_duckDepth = (float)depth * (1.0f / 127.0f);
 	if (rel != rel_last) {
 		/* Release 30 ms .. 600 ms: never shorter, or the follower would
@@ -1104,6 +1109,7 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 	 */
 	uint8_t duckSlot = 0xFFu;
 	float duckGain = 1.0f;
+	uint8_t dryUsed = 0u;
 
 	if (mixer_duckValid) {
 		mixer_duckValid--;
@@ -1163,6 +1169,20 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 		}
 		pan = instrumentManager_runtimePan(slot);
 		/*
+		 * dst `dry`: the source voice is split; (1 - dry) goes the normal
+		 * way through the MAIN insert, dry goes to mixer_dryMain and joins
+		 * MAIN after the insert. The ramps keep the gains continuous.
+		 */
+		float mainGain = voiceGain;
+		float mainLast = mixer_voice_last_gain[slot];
+		const uint8_t dryHere = (uint8_t)(duckSlot < 6u && slot == duckSlot &&
+				(mixer_duckDry > 0.0f || mixer_dryLast > 0.0f));
+
+		if (dryHere) {
+			mainGain = voiceGain * (1.0f - mixer_duckDry);
+			mainLast = mixer_voice_last_gain[slot] * (1.0f - mixer_dryLast);
+		}
+		/*
 		 * One-pass dry + send when the send is active (S073 Step 5).
 		 *
 		 * What:       with an active send (the existing condition, kept by
@@ -1182,14 +1202,30 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 		if (fx_active && (sendGain > 0.0f || mixer_send_last_gain[slot] > 0.0f))
 			mixer_addVoiceInt16ToOutputAndFx(effectiveRouting[slot],
 					squareRootLut[127-pan], squareRootLut[pan],
-					sampleData, voiceGain, mixer_voice_last_gain[slot],
+					sampleData, mainGain, mainLast,
 					sendGain, mixer_send_last_gain[slot], fx_stereo_in,
 					&output[pos],&output[pos+1],&output2[pos],&output2[pos+1]);
 		else
 			mixer_addVoiceInt16ToOutput(effectiveRouting[slot],
 					squareRootLut[127-pan], squareRootLut[pan],
-					sampleData, voiceGain, mixer_voice_last_gain[slot],
+					sampleData, mainGain, mainLast,
 					&output[pos],&output[pos+1],&output2[pos],&output2[pos+1]);
+		if (dryHere) {
+			if (!dryUsed) {
+				memset(mixer_dryMain, 0, sizeof(mixer_dryMain));
+				dryUsed = 1u;
+			}
+			/* OUT 2 (outL/outR) is outside the insert: write it as usual. */
+			mixer_addVoiceInt16ToOutput(effectiveRouting[slot],
+					squareRootLut[127-pan], squareRootLut[pan],
+					sampleData, voiceGain * mixer_duckDry,
+					mixer_voice_last_gain[slot] * mixer_dryLast,
+					&output[pos],&output[pos+1],
+					&mixer_dryMain[0],&mixer_dryMain[1]);
+			mixer_dryLast = mixer_duckDry;
+		} else if (slot == duckSlot) {
+			mixer_dryLast = 0.0f;
+		}
 		mixer_voice_last_gain[slot] = voiceGain;
 		mixer_send_last_gain[slot] = sendGain;
 		if (fx_active && slot != 0u)
@@ -1313,6 +1349,12 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 		}
 	}
 
+	/* dst `dry`: the dry share of the source voice joins MAIN here. */
+	if (dryUsed) {
+		for (uint8_t i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++)
+			output2[pos + i] = bufferTool_satAdd32(output2[pos + i],
+			                                       mixer_dryMain[i]);
+	}
 	busComp_processBlock(&output2[pos], &output[pos], fx_scene);
 	/* PERF pot 4: DJ filter on the whole machine, last in the chain. */
 	djFilter_processBlock(&output2[pos], &output[pos]);
