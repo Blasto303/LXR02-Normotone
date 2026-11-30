@@ -1236,7 +1236,7 @@ const enum Datatypes parameter_dtypes[NUM_PARAMS] = {
     [PAR_MIDI_FILT_TX] = DTYPE_MENU|(MENU_MIDI_FILTERING<<4),
     [PAR_MIDI_FILT_RX] = DTYPE_MENU|(MENU_MIDI_FILTERING<<4),
     [PAR_PRESCALER_CLOCK_IN] = DTYPE_MENU|(MENU_PPQ<<4),
-    [PAR_PRESCALER_CLOCK_OUT1] = DTYPE_MENU|(MENU_PPQ<<4),
+    [PAR_PRESCALER_CLOCK_OUT1] = DTYPE_MENU|(MENU_CLK_OUT<<4),
     [PAR_PRESCALER_CLOCK_OUT2] = DTYPE_MENU|(MENU_PPQ<<4),
     [PAR_TRIG_GATE_MODE] = DTYPE_ON_OFF,
     [PAR_BAR_RESET_MODE] = DTYPE_ON_OFF,
@@ -11657,6 +11657,7 @@ static uint8_t getMaxEntriesForMenu(uint8_t menuId)
     case MENU_MIDI_ROUTING:  return (uint8_t)midiRoutingNames[0][0];
     case MENU_MIDI_FILTERING:return (uint8_t)midiFilterNames[0][0];
     case MENU_PPQ:           return (uint8_t)ppqNames[0][0];
+    case MENU_CLK_OUT:       return (uint8_t)clkOutNames[0][0];
     case MENU_EXT_SYNC:      return (uint8_t)extSyncNames[0][0];
     case MENU_TRACK_SCALE:    return (uint8_t)STEP_SCALE_COUNT;
     default: return 0;
@@ -11702,6 +11703,7 @@ static void getMenuItemNameForValue(uint8_t menuId, uint8_t curParmVal, char *bu
     case MENU_MIDI_ROUTING:   p = midiRoutingNames[curParmVal+1];   break;
     case MENU_MIDI_FILTERING: p = midiFilterNames[curParmVal+1];    break;
     case MENU_PPQ:            p = ppqNames[curParmVal+1];           break;
+    case MENU_CLK_OUT:      p = clkOutNames[curParmVal+1];      break;
     case MENU_EXT_SYNC:       p = extSyncNames[curParmVal+1];       break;
     case MENU_TRACK_SCALE: {
         /*

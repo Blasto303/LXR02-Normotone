@@ -116,6 +116,11 @@ typedef struct TriggerEvent {
 } TriggerEvent;
 
 uint8_t trigger_dividerClockOut1 = PRE_4_PPQ;
+/* CLK OUT track mode state (triggerJacks_setClockOut1Ppq). */
+#define TRIGGER_TRACK_PULSE_US 10000u   /* 10 ms high */
+static volatile uint8_t trigger_outTrack = 0xFFu;
+static volatile uint8_t trigger_outPulseHigh;
+static volatile uint32_t trigger_outPulseUs;
 uint8_t trigger_dividerClockOut2 = PRE_4_PPQ;
 uint8_t trigger_prescalerClockInput = PRE_4_PPQ;
 
@@ -366,6 +371,13 @@ uint8_t triggerJacks_tick(void)
 	uint8_t processed = 0;
 	uint8_t budget = TRIGGER_EVENT_RING_SIZE;
 
+	/* Track mode: end the trigger after TRIGGER_TRACK_PULSE_US. */
+	if (trigger_outPulseHigh &&
+	    timebase_tim2Delta(timebase_tim2Now(), trigger_outPulseUs) >=
+	        TRIGGER_TRACK_PULSE_US) {
+		trigger_outPulseHigh = 0u;
+		trigger_setClkOut(0);
+	}
 	while (budget-- && trigger_popEvent(&event)) {
 		processed = 1;
 		if (event.type == TRIGGER_EVENT_CLOCK)
@@ -396,10 +408,33 @@ void triggerJacks_setClockInputPpq(uint8_t menuValue)
 	trigger_havePulseTempo = 0;
 }
 
+/*
+ * CLK OUT track mode (co1 = DR1..OHH, menu values 5..11): the jack sends a
+ * short trigger on every hit of that track instead of the clock, for an
+ * external envelope / VCA. 0xFF = clock mode.
+ */
+
 void triggerJacks_setClockOut1Ppq(uint8_t menuValue)
 {
-	trigger_dividerClockOut1 = trigger_ppqMenuToPrescaler(menuValue);
+	if (menuValue >= 5u && menuValue <= 11u) {
+		trigger_outTrack = (uint8_t)(menuValue - 5u);
+	} else {
+		trigger_outTrack = 0xFFu;
+		trigger_dividerClockOut1 = trigger_ppqMenuToPrescaler(menuValue);
+	}
 	trigger_nextPulseOut1 = 0;
+	trigger_outPulseHigh = 0u;
+	trigger_setClkOut(0);
+}
+
+/* Every voice trigger (MidiVoiceControl funnel: sequencer, rolls, MIDI). */
+void triggerJacks_voiceHit(uint8_t track, uint8_t velocity)
+{
+	if (velocity == 0u || track != trigger_outTrack)
+		return;
+	trigger_outPulseUs = timebase_tim2Now();
+	trigger_outPulseHigh = 1u;
+	trigger_setClkOut(1);
 }
 
 void triggerJacks_setClockOut2Ppq(uint8_t menuValue)
@@ -411,6 +446,8 @@ void triggerJacks_setClockOut2Ppq(uint8_t menuValue)
 
 void trigger_clockTick(uint8_t pos)
 {
+	if (trigger_outTrack != 0xFFu)
+		return;                         /* track mode: no clock pulses */
 	if (pos == 1u)
 		trigger_nextPulseOut1 = 0;
 
