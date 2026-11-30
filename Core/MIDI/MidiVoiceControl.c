@@ -47,6 +47,7 @@
 
 
 
+#include "triggerJacks.h"
 #include "MidiVoiceControl.h"
 #include "DrumVoice.h"
 #include "Snare.h"
@@ -228,6 +229,8 @@ static void voiceControl_triggerNow(uint8_t voice, uint8_t note, uint8_t vel, ui
 	 * all share this funnel, preserving same-block duck timing.
 	 */
 	busComp_sidechainTrigger(voice, vel);
+	/* CLK OUT in track mode (co1 = DR1..OHH): a trigger per hit. */
+	triggerJacks_voiceHit(voice, vel);
 
 	led_pulseLed((uint8_t)(LED_VOICE1 + voice));
 }
