@@ -23,6 +23,10 @@ Plaits engines; `2` builds the conversion tables first, as after boot).
 `BENCH_COMPT` the bus compressor amount and time (rumble A/B renders).
 `BENCH_OUT="slot:route,..."` sets per-voice outputs (0 St1, 1 St2, 2 L1, 3 R1,
 4 L2, 5 R2); `BENCH_SLIDERS="0.8,..."` sets the six faders.
+`BENCH_MAIN=1` puts the cables in MAIN: without it St1 goes to OUT2, past the
+`dst` insert and the bus compressor. `BENCH_COMPOFF=1` turns the compressor off.
+`<scene> <fx> solo <mask> [period] [offset]` plays DRUM1 with the masked voices
+triggered beside it (faders at 0: heard only if they disturb the kick).
 `<bank> <blocks per pattern> chain 1,5,9 [plaits]` plays patterns in turn
 through the LIVE pattern change (Effect tails carry over) into BENCH_DUMP.
 `... plaits` runs the PLAITS scenario: toggle, pattern changes, KIT swap,
@@ -43,3 +47,7 @@ wrappers in callgrind (`--threshold=100 --auto=no`).
 
     tools/cpu_bench/build_fg.sh
     valgrind --tool=callgrind build/cpu_bench_fg/harness card.img 108 15 1
+
+`FG_PLAITS=1`, `FG_FXOFF=1` set the Scene mode; `FG_CLEAR=mask` empties tracks,
+`FG_MUTE=mask` mutes them; `FG_DUMP=file` writes the audio (muted against empty
+tracks must give the same bytes).

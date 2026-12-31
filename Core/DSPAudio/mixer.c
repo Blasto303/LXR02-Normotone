@@ -999,6 +999,50 @@ void mixer_setDuck(uint8_t src, uint8_t depth, uint8_t rel, uint8_t dry)
 	mixer_duckValid = 4u;
 }
 
+/*
+ * Output ceiling of one stereo pair (Normotone).
+ *
+ * What: below MIXER_CEIL_KNEE (-1.9 dBFS) samples are untouched, to the bit;
+ * above, a rational curve with unit slope at the knee bends them towards
+ * full scale, which it never reaches. Why: six voices, the FX return and the
+ * two pan laws add up to +3 dB over full scale when the kick and another
+ * drum land together, and the 24-bit pack cut those peaks flat: a small
+ * crack on the low end at each coincidence. `soft` is 0 for a pair already
+ * shaped by the bus compressor (own ceiling) or the `dst` insert, whose sound
+ * must not move: there the samples are only counted. Cost: one compare per
+ * sample, a division only above the knee. mixer_clipCount counts the blocks
+ * that went over full scale (CPU page, "CLP").
+ */
+#define MIXER_CEIL_FS    8388352.0f
+#define MIXER_CEIL_KNEE  (0.8f * MIXER_CEIL_FS)
+volatile uint32_t mixer_clipCount;
+
+static void mixer_outputCeiling(sample_mx_t *buf, uint8_t soft)
+{
+	const sample_mx_t knee = (sample_mx_t)MIXER_CEIL_KNEE;
+	const float span = MIXER_CEIL_FS - MIXER_CEIL_KNEE;
+	uint8_t over = 0u;
+	uint8_t i;
+
+	for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++) {
+		const sample_mx_t s = buf[i];
+
+		if (s > knee || s < -knee) {
+			const float a = fabsf((float)s);
+
+			if (a > MIXER_CEIL_FS)
+				over = 1u;
+			if (soft) {
+				const float t = (a - MIXER_CEIL_KNEE) * (1.0f / span);
+				const float y = MIXER_CEIL_KNEE + span * t / (1.0f + t);
+
+				buf[i] = (sample_mx_t)((s < 0) ? -y : y);
+			}
+		}
+	}
+	mixer_clipCount += over;
+}
+
 void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 {
 
@@ -1358,5 +1402,14 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 	busComp_processBlock(&output2[pos], &output[pos], fx_scene);
 	/* PERF pot 4: DJ filter on the whole machine, last in the chain. */
 	djFilter_processBlock(&output2[pos], &output[pos]);
+	{
+		const uint8_t cmp = scene_getBusCompSetting(fx_scene,
+				SCENE_BUS_COMP_MODE);
+
+		mixer_outputCeiling(&output2[pos], (uint8_t)(!fx_insert &&
+				cmp != SCENE_BUS_COMP_MODE_ST1));
+		mixer_outputCeiling(&output[pos],
+				(uint8_t)(cmp != SCENE_BUS_COMP_MODE_ST2));
+	}
 
 }

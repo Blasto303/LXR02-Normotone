@@ -240,7 +240,13 @@ static volatile uint8_t ready_head      = 0;
 static volatile uint8_t ready_tail      = 0;
 static volatile uint8_t ready_count     = 0;
 static volatile uint8_t render_slot     = 0;
-static volatile uint8_t last_played_slot = 0;
+/*
+ * Dropout concealment (Normotone), owned by the Stream 4 ISR.
+ * pack_last: last sample packed per DAC and channel (S24). pack_gap: the
+ * previous half was a dropout, so the next real one ramps from pack_last.
+ */
+static int32_t pack_last[2][2];
+static uint8_t pack_gap;
 static volatile uint8_t audio_hw_initialized = 0;
 /*
  * Authoritative codec-hardware suspension state; no S058 allocation.
@@ -287,7 +293,8 @@ static void audioCodec_resetQueueState(void)
     ready_head           = 0;
     ready_tail           = 0;
     ready_count          = 0;
-    last_played_slot     = 0;
+    pack_gap             = 0;
+    memset(pack_last, 0, sizeof(pack_last));
     ready_queue[0]       = 0;
     ready_queue[1]       = 0;
 }
@@ -432,6 +439,52 @@ static void pack_half(volatile int16_t *dst, const sample_mx_t *src)
     }
 }
 
+/*
+ * Dropout: no rendered buffer is ready when the DMA needs one.
+ *
+ * What: pack_hold() holds the last sample of each channel, easing towards
+ * zero (time constant 23 ms); pack_resume() adds what is left of the step to
+ * the first 32 frames of the next real buffer, ramped to zero. Why: the old
+ * code played the previous 2.18 ms again. The render is late, not lost, so
+ * the next buffer carries on from exactly where the sound stopped: a replay
+ * makes two jumps in the waveform, plain cracks under a kick, a hold makes
+ * none. Without a dropout neither function runs and the output is the same
+ * to the bit. Context: Stream 4 ISR.
+ */
+#define PACK_RAMP 32
+
+static void pack_hold(volatile int16_t *dst, int32_t last[2])
+{
+    volatile dma_word_t *dstw = (volatile dma_word_t *)dst;
+
+    for (uint32_t i = 0; i < AUDIO_DMA_FRAMES; i++) {
+        last[0] -= last[0] / 1024;
+        last[1] -= last[1] / 1024;
+        dstw[2*i + 0] = pack_frameWord(last[0]);
+        dstw[2*i + 1] = pack_frameWord(last[1]);
+    }
+}
+
+static void pack_resume(volatile int16_t *dst, const sample_mx_t *src,
+                        const int32_t last[2])
+{
+    volatile dma_word_t *dstw = (volatile dma_word_t *)dst;
+
+    for (uint32_t c = 0; c < 2u; c++) {
+        const int32_t step = (last[c] - sampleMix_toS24(src[c])) / PACK_RAMP;
+
+        for (int32_t i = 0; i < PACK_RAMP; i++)
+            dstw[2*i + c] = pack_frameWord(sampleMix_toS24(
+                sampleMix_toS24(src[2*i + c]) + step * (PACK_RAMP - i)));
+    }
+}
+
+static void pack_keepLast(const sample_mx_t *src, int32_t last[2])
+{
+    last[0] = sampleMix_toS24(src[2*(AUDIO_DMA_FRAMES - 1) + 0]);
+    last[1] = sampleMix_toS24(src[2*(AUDIO_DMA_FRAMES - 1) + 1]);
+}
+
 static void pack_audio_half(uint8_t half)
 {
     volatile int16_t *dst1 = &dma_buffer [half ? AUDIO_DMA_FRAMES * 4 : 0];
@@ -445,11 +498,21 @@ static void pack_audio_half(uint8_t half)
         ready_count--;
     } else {
         audioCodec_underrunCount++;
-        slot = last_played_slot;
+        pack_hold(dst1, pack_last[0]);
+        pack_hold(dst2, pack_last[1]);
+        pack_gap = 1u;
+        __asm volatile("dsb" ::: "memory");
+        return;
     }
-    last_played_slot = slot;
     pack_half(dst1, audioOutBuffer [slot]);
     pack_half(dst2, audioOutBuffer2[slot]);
+    if (pack_gap) {
+        pack_resume(dst1, audioOutBuffer [slot], pack_last[0]);
+        pack_resume(dst2, audioOutBuffer2[slot], pack_last[1]);
+        pack_gap = 0u;
+    }
+    pack_keepLast(audioOutBuffer [slot], pack_last[0]);
+    pack_keepLast(audioOutBuffer2[slot], pack_last[1]);
     /*
      * Complete the packed half before the ISR returns (S073 Step 3b).
      *

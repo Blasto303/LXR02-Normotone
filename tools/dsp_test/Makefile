@@ -26,7 +26,7 @@ NEW_FILTER_SYMS := svf_padeNum svf_padeDen $(FILTER_SYMS)
 fn = $(foreach s,$(1),--func $(s))
 rn = $(foreach s,$(2),--rename $(s)=$(1)$(s))
 
-.PHONY: selftest filter special_tags pack postchain octave mixer \
+.PHONY: selftest filter special_tags pack gap postchain octave mixer \
         armcheck-filter armcheck-postchain armcheck-mixer clean
 $(GEN):
 	mkdir -p $(GEN)
@@ -61,6 +61,15 @@ pack: | $(GEN)
 	  --rename pack_half=new_pack_half --out $(GEN)/pack_new.c
 	$(HOSTCC) $(HOSTFLAGS) test_pack.c -o build/pack -lm
 	./build/pack
+
+# Dropout concealment of the packer: one late buffer under a kick.
+gap: | $(GEN)
+	$(EX) --src $(ROOT)/Core/Hardware/AudioCodecManager.c \
+	  $(call fn,sampleMix_toS24 pack_frameWord pack_half pack_hold pack_resume pack_keepLast pack_audio_half) \
+	  --out $(GEN)/gap_new.c
+	sed -i '/__asm volatile("dsb"/d' $(GEN)/gap_new.c
+	$(HOSTCC) $(HOSTFLAGS) test_gap.c -o build/gap -lm
+	./build/gap
 
 # Step 4 host gate: frozen multi-pass voice chains equal fused helpers.
 postchain: | $(GEN)
