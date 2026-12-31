@@ -533,6 +533,27 @@ static void mixer_addVoiceInt16ToOutput(uint8_t dest,
 	const float inv_size = 1.f / (OUTPUT_DMA_SIZE - 1.f);
 	const float gain_delta = gain - lastGain;
 
+	/* Fader or volume at 0 for the whole block: every sample adds 0. */
+	if (gain == 0.0f && lastGain == 0.0f)
+		return;
+	/* Steady gain, the usual case: the ramp term is 0, same samples. */
+	if (gain_delta == 0.0f && (dest == MIXER_ROUTING_DAC1_STEREO ||
+	                           dest == MIXER_ROUTING_DAC2_STEREO)) {
+		sample_mx_t *l = (dest == MIXER_ROUTING_DAC1_STEREO) ? outL2 : outL;
+		sample_mx_t *r = (dest == MIXER_ROUTING_DAC1_STEREO) ? outR2 : outR;
+
+		for(i=0;i<OUTPUT_DMA_SIZE;i++)
+		{
+			const int16_t s16 = (int16_t)((float)data[i] * gain);
+			const float sm = (float)sampleMix_fromInt16(s16);
+			*l = bufferTool_satAdd32(*l, (sample_mx_t)(sm * panL));
+			l += 2;
+			*r = bufferTool_satAdd32(*r, (sample_mx_t)(sm * panR));
+			r += 2;
+		}
+		return;
+	}
+
 	switch(dest)
 	{
 	case MIXER_ROUTING_DAC1_STEREO:
@@ -747,6 +768,31 @@ static void mixer_addVoiceInt16ToOutputAndFx(uint8_t dest,
 					mixer_fx_bus.mx[0][i], (sample_mx_t)sample);              \
 		}                                                                     \
 	} while (0)
+
+	/* Steady gains into a stereo pair, the usual case: both ramp terms are
+	 * 0, same samples. */
+	if (gain_delta == 0.0f && send_delta == 0.0f && stereo &&
+	    (dest == MIXER_ROUTING_DAC1_STEREO || dest == MIXER_ROUTING_DAC2_STEREO)) {
+		sample_mx_t *l = (dest == MIXER_ROUTING_DAC1_STEREO) ? outL2 : outL;
+		sample_mx_t *r = (dest == MIXER_ROUTING_DAC1_STEREO) ? outR2 : outR;
+
+		for(i=0;i<OUTPUT_DMA_SIZE;i++)
+		{
+			const float x = (float)data[i];
+			const float sm = (float)sampleMix_fromInt16((int16_t)(x * gain));
+			const float sample = x * sendGain * 256.0f;
+
+			mixer_fx_bus.mx[0][i] = bufferTool_satAdd32(
+					mixer_fx_bus.mx[0][i], (sample_mx_t)(sample * panL));
+			mixer_fx_bus.mx[1][i] = bufferTool_satAdd32(
+					mixer_fx_bus.mx[1][i], (sample_mx_t)(sample * panR));
+			*l = bufferTool_satAdd32(*l, (sample_mx_t)(sm * panL));
+			l += 2;
+			*r = bufferTool_satAdd32(*r, (sample_mx_t)(sm * panR));
+			r += 2;
+		}
+		return;
+	}
 
 	switch(dest)
 	{
@@ -1002,7 +1048,7 @@ void mixer_setDuck(uint8_t src, uint8_t depth, uint8_t rel, uint8_t dry)
 /*
  * Output limiter of one stereo pair (Normotone).
  *
- * What: -4.5 dB on the pair, then one gain for both channels that brings the
+ * What: -6 dB on the pair, then one gain for both channels that brings the
  * block's peak down to MIXER_LIM_CEIL when it would pass it, and comes back
  * to 1 with an 80 ms time constant. Why: six voices, the FX return and the
  * two pan laws add up to 7 dB over full scale when the kick lands with other
@@ -1010,16 +1056,17 @@ void mixer_setDuck(uint8_t src, uint8_t depth, uint8_t rel, uint8_t dry)
  * known before it plays, so the gain ramps down up to the peak sample; a
  * sample still over the ceiling during that ramp gets the exact gain that
  * puts it on the ceiling. No added latency. Below the ceiling the pair is
- * only scaled. The -4.5 dB applies to both pairs and every mode, `dst` and
- * compressor included, so their balance does not move. Its value: on 32 bench
- * renders per mode (faders 0.8), the smallest cut that leaves every dry render
- * alone; delay/reverb is reduced by 2.8 dB at worst (4.3 dB with -3 dB).
+ * only scaled. The -6 dB applies to both pairs and every mode, `dst` and
+ * compressor included, so their balance does not move. Its value: over 3,200
+ * bench renders (160 patterns, kit and Plaits, 10 modes, faders 0.8), `dst`
+ * and compressor never reach the limiter, dry reaches it in 27 of 320 (2.0 dB
+ * at worst), delay/reverb in 133 of 320 (3.6 dB at worst, 3 above 3 dB).
  * Inputs: buf, interleaved S24-scaled int32; gain, the pair's state.
  * mixer_clipCount counts the blocks that were over full scale before the
- * -4.5 dB, those the old output clipped (CPU page, "CLP").
+ * -6 dB, those the old output clipped (CPU page, "CLP").
  */
 #define MIXER_LIM_FS       8388352.0f
-#define MIXER_LIM_TRIM     0.59566214f
+#define MIXER_LIM_TRIM     0.50118723f
 #define MIXER_LIM_CEIL     (0.95f * MIXER_LIM_FS)
 #define MIXER_LIM_RELEASE  0.99097f     /* exp(-0.7255 ms / 80 ms) */
 volatile uint32_t mixer_clipCount;
@@ -1457,7 +1504,7 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 	busComp_processBlock(&output2[pos], &output[pos], fx_scene);
 	/* PERF pot 4: DJ filter on the whole machine, last in the chain. */
 	djFilter_processBlock(&output2[pos], &output[pos]);
-	/* -4.5 dB and limiter, the last stage before the 24-bit pack. */
+	/* -6 dB and limiter, the last stage before the 24-bit pack. */
 	mixer_outputLimiter(&output2[pos], &mixer_limGain[0]);
 	mixer_outputLimiter(&output[pos], &mixer_limGain[1]);
 

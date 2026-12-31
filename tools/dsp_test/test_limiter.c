@@ -9,7 +9,7 @@
  * Affiliates: mixer.c mixer_outputLimiter().
  */
 #define MIXER_LIM_FS       8388352.0f
-#define MIXER_LIM_TRIM     0.59566214f
+#define MIXER_LIM_TRIM     0.50118723f
 #define MIXER_LIM_CEIL     (0.95f * MIXER_LIM_FS)
 #define MIXER_LIM_RELEASE  0.99097f
 static uint32_t mixer_clipCount;
