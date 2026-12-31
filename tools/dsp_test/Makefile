@@ -26,7 +26,7 @@ NEW_FILTER_SYMS := svf_padeNum svf_padeDen $(FILTER_SYMS)
 fn = $(foreach s,$(1),--func $(s))
 rn = $(foreach s,$(2),--rename $(s)=$(1)$(s))
 
-.PHONY: selftest filter special_tags pack gap postchain octave mixer \
+.PHONY: selftest filter special_tags pack gap limiter armcost-limiter postchain octave mixer \
         armcheck-filter armcheck-postchain armcheck-mixer clean
 $(GEN):
 	mkdir -p $(GEN)
@@ -70,6 +70,19 @@ gap: | $(GEN)
 	sed -i '/__asm volatile("dsb"/d' $(GEN)/gap_new.c
 	$(HOSTCC) $(HOSTFLAGS) test_gap.c -o build/gap -lm
 	./build/gap
+
+# Output limiter: ceiling, gain continuity, unity below the ceiling.
+limiter: | $(GEN)
+	$(EX) --src $(ROOT)/Core/DSPAudio/mixer.c --func mixer_outputLimiter \
+	  --out $(GEN)/limiter.c
+	$(HOSTCC) $(HOSTFLAGS) test_limiter.c -o build/limiter -lm
+	./build/limiter
+
+# Instructions of one call on Cortex-M7 code, counted under qemu-arm.
+armcost-limiter: limiter
+	$(ARMCC) $(ARMFLAGS) -include prelude.h -DQEMU_START -nostartfiles --specs=nosys.specs test_limiter.c \
+	  -o build/limiter_arm.elf -lm
+	python3 qemu_count.py build/limiter_arm.elf s q r a
 
 # Step 4 host gate: frozen multi-pass voice chains equal fused helpers.
 postchain: | $(GEN)

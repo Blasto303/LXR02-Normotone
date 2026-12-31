@@ -72,6 +72,7 @@ for testing.
 | `test_filter.c` | ZDF filter: old against new over the full grid, both int16 and float variants, with the S1 report. Also the old-against-old self-test. |
 | `test_pack.c` | DMA pack: old halfword packer against the word-store packer, byte for byte. |
 | `test_gap.c` | Late render: the DMA half holds the last sample and ramps back, against the old replay of the previous buffer. |
+| `test_limiter.c`, `qemu_count.py` | Output limiter: ceiling, return to unity, no added step; instruction count of its Cortex-M7 code. |
 | `test_postchain.c` | Voice post-chains: old separate passes against the fused helpers, all four engines. |
 | `test_octave.c` | Wavetable octave selection: `log2f()` formula against the edge table, every float from 0.001 to 65,536 Hz. |
 | `test_mixer.c` | Mixer: old dry + send calls against the combined function. |
@@ -197,6 +198,8 @@ S073 tree.
 | `special_tags` | §4.4 | seconds | `special tags OK (155 rows, 0 mismatches)` |
 | `pack` | DMA pack, old against new, including clamp values | seconds | `pack differing bytes: 0` |
 | `gap` | Late render: output step at a dropout, old against new | seconds | `ok` |
+| `limiter` | Output limiter on tones and noise up to +12 dBFS | seconds | `ok` |
+| `armcost-limiter` | Instructions per call and per pair: silent, quiet, release, worst attack (needs `qemu-user`) | seconds | about 244, 722, 1197, 2141 |
 | `postchain` | Fused post-chains, four engines, all distortion shapes, gain ramps, `volumeMod` both ways | seconds | `post-chain differing samples: 0` |
 | `armcheck-postchain` | ARM `MATCH` for Drum, Snare and Cymbal/HiHat | seconds | three `MATCH` lines |
 | `octave` | Octave-edge selection over every float in range | seconds | `octave mismatches: 16, max edge distance: 2 ulps, max error: 0.000403883111 cents` |

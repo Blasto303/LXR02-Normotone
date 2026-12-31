@@ -1000,47 +1000,102 @@ void mixer_setDuck(uint8_t src, uint8_t depth, uint8_t rel, uint8_t dry)
 }
 
 /*
- * Output ceiling of one stereo pair (Normotone).
+ * Output limiter of one stereo pair (Normotone).
  *
- * What: below MIXER_CEIL_KNEE (-1.9 dBFS) samples are untouched, to the bit;
- * above, a rational curve with unit slope at the knee bends them towards
- * full scale, which it never reaches. Why: six voices, the FX return and the
- * two pan laws add up to +3 dB over full scale when the kick and another
- * drum land together, and the 24-bit pack cut those peaks flat: a small
- * crack on the low end at each coincidence. `soft` is 0 for a pair already
- * shaped by the bus compressor (own ceiling) or the `dst` insert, whose sound
- * must not move: there the samples are only counted. Cost: one compare per
- * sample, a division only above the knee. mixer_clipCount counts the blocks
- * that went over full scale (CPU page, "CLP").
+ * What: -4.5 dB on the pair, then one gain for both channels that brings the
+ * block's peak down to MIXER_LIM_CEIL when it would pass it, and comes back
+ * to 1 with an 80 ms time constant. Why: six voices, the FX return and the
+ * two pan laws add up to 7 dB over full scale when the kick lands with other
+ * drums, and the 24-bit pack cut those peaks flat. How: the whole block is
+ * known before it plays, so the gain ramps down up to the peak sample; a
+ * sample still over the ceiling during that ramp gets the exact gain that
+ * puts it on the ceiling. No added latency. Below the ceiling the pair is
+ * only scaled. The -4.5 dB applies to both pairs and every mode, `dst` and
+ * compressor included, so their balance does not move. Its value: on 32 bench
+ * renders per mode (faders 0.8), the smallest cut that leaves every dry render
+ * alone; delay/reverb is reduced by 2.8 dB at worst (4.3 dB with -3 dB).
+ * Inputs: buf, interleaved S24-scaled int32; gain, the pair's state.
+ * mixer_clipCount counts the blocks that were over full scale before the
+ * -4.5 dB, those the old output clipped (CPU page, "CLP").
  */
-#define MIXER_CEIL_FS    8388352.0f
-#define MIXER_CEIL_KNEE  (0.8f * MIXER_CEIL_FS)
+#define MIXER_LIM_FS       8388352.0f
+#define MIXER_LIM_TRIM     0.59566214f
+#define MIXER_LIM_CEIL     (0.95f * MIXER_LIM_FS)
+#define MIXER_LIM_RELEASE  0.99097f     /* exp(-0.7255 ms / 80 ms) */
 volatile uint32_t mixer_clipCount;
+static float mixer_limGain[2] = { 1.0f, 1.0f };
 
-static void mixer_outputCeiling(sample_mx_t *buf, uint8_t soft)
+static void mixer_outputLimiter(sample_mx_t *buf, float *gain)
 {
-	const sample_mx_t knee = (sample_mx_t)MIXER_CEIL_KNEE;
-	const float span = MIXER_CEIL_FS - MIXER_CEIL_KNEE;
-	uint8_t over = 0u;
-	uint8_t i;
+	int32_t peak = 0;
+	int32_t bits = 0;
+	uint32_t at = 0u;
+	uint32_t i;
+	float g = *gain;
+	float target = 1.0f - (1.0f - g) * MIXER_LIM_RELEASE;
+	float top;
 
-	for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++) {
-		const sample_mx_t s = buf[i];
+	if (target > 0.9999f)
+		target = 1.0f;
+	/*
+	 * bits: every magnitude bit in use. Zero is a silent pair (unused
+	 * output); under 2^23 the pair is under full scale, so after the trim
+	 * it cannot reach the ceiling and the exact peak is not needed.
+	 */
+#pragma GCC unroll 8
+	for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++)
+		bits |= buf[i] ^ (buf[i] >> 31);
+	if (!bits) {
+		*gain = target;
+		return;
+	}
+	if (bits >> 23) {
+		for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++) {
+			const int32_t a = (buf[i] < 0) ? -buf[i] : buf[i];
 
-		if (s > knee || s < -knee) {
-			const float a = fabsf((float)s);
-
-			if (a > MIXER_CEIL_FS)
-				over = 1u;
-			if (soft) {
-				const float t = (a - MIXER_CEIL_KNEE) * (1.0f / span);
-				const float y = MIXER_CEIL_KNEE + span * t / (1.0f + t);
-
-				buf[i] = (sample_mx_t)((s < 0) ? -y : y);
+			if (a > peak) {
+				peak = a;
+				at = i;
 			}
 		}
+		if ((float)peak > MIXER_LIM_FS)
+			mixer_clipCount++;
+		top = (float)peak * MIXER_LIM_TRIM;
+		if (top * target > MIXER_LIM_CEIL)
+			target = MIXER_LIM_CEIL / top;
 	}
-	mixer_clipCount += over;
+	*gain = target;
+
+	if (target == g) {
+		const float k = g * MIXER_LIM_TRIM;
+
+#pragma GCC unroll 8
+		for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++)
+			buf[i] = (sample_mx_t)((float)buf[i] * k);
+		return;
+	}
+	{
+		/* Down: to the peak frame. Up: over the block. */
+		const uint32_t frames = (target < g) ? (at >> 1) + 1u
+		                                     : OUTPUT_DMA_SIZE;
+		const float step = (target - g) * MIXER_LIM_TRIM / (float)frames;
+		const float kEnd = target * MIXER_LIM_TRIM;
+		float k = g * MIXER_LIM_TRIM;
+
+		for (i = 0u; i < OUTPUT_DMA_SIZE; i++) {
+			const float l = (float)buf[2u * i];
+			const float r = (float)buf[2u * i + 1u];
+			const float a = fmaxf(fabsf(l), fabsf(r));
+			float kk;
+
+			k = (i + 1u < frames) ? k + step : kEnd;
+			kk = k;
+			if (a * k > MIXER_LIM_CEIL)
+				kk = MIXER_LIM_CEIL / a;
+			buf[2u * i] = (sample_mx_t)(l * kk);
+			buf[2u * i + 1u] = (sample_mx_t)(r * kk);
+		}
+	}
 }
 
 void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
@@ -1402,14 +1457,8 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 	busComp_processBlock(&output2[pos], &output[pos], fx_scene);
 	/* PERF pot 4: DJ filter on the whole machine, last in the chain. */
 	djFilter_processBlock(&output2[pos], &output[pos]);
-	{
-		const uint8_t cmp = scene_getBusCompSetting(fx_scene,
-				SCENE_BUS_COMP_MODE);
-
-		mixer_outputCeiling(&output2[pos], (uint8_t)(!fx_insert &&
-				cmp != SCENE_BUS_COMP_MODE_ST1));
-		mixer_outputCeiling(&output[pos],
-				(uint8_t)(cmp != SCENE_BUS_COMP_MODE_ST2));
-	}
+	/* -4.5 dB and limiter, the last stage before the 24-bit pack. */
+	mixer_outputLimiter(&output2[pos], &mixer_limGain[0]);
+	mixer_outputLimiter(&output[pos], &mixer_limGain[1]);
 
 }
