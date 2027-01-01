@@ -144,13 +144,13 @@ static void boot_show_splash(void)
     lcd_data(2);
     lcd_data(3);
     lcd_data(4);
-    lcd_string("      voskomm");
+    lcd_string("    Normotone");
 
     lcd_setcursor(0, 2);
     lcd_data(5);
     lcd_data(6);
     lcd_data(7);
-    lcd_string("helicase 0.00");
+    lcd_string("         1.00");
 }
 
 static inline uint32_t irq_getBasepri(void)

@@ -143,12 +143,34 @@ static const uint8_t lcd_char_ellipsis[8] = {
     0b00000
 };
 
-static const uint8_t lcd_splash_char_1[8] = { 0x0e, 0x0e, 0x06, 0x07, 0x03, 0x03, 0x01, 0x00 }; /* top-left */
-static const uint8_t lcd_splash_char_2[8] = { 0x00, 0x1f, 0x00, 0x00, 0x0f, 0x00, 0x10, 0x1e }; /* top-mid */
-static const uint8_t lcd_splash_char_3[8] = { 0x02, 0x02, 0x02, 0x04, 0x04, 0x08, 0x10, 0x00 }; /* top-right */
-static const uint8_t lcd_splash_char_4[8] = { 0x00, 0x00, 0x00, 0x01, 0x02, 0x04, 0x04, 0x09 }; /* bottom-left */
-static const uint8_t lcd_splash_char_5[8] = { 0x07, 0x01, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x1f }; /* bottom-mid */
-static const uint8_t lcd_splash_char_6[8] = { 0x00, 0x10, 0x18, 0x1c, 0x0c, 0x0e, 0x06, 0x06 }; /* bottom-right */
+/*
+ * Boot logo: the Normotone mark (N in a circle, normotone.com), 3x2 cells.
+ * Drawn on a 17x17 grid; the gaps between cells (columns 5 and 11, row 8)
+ * are not lit by the display and are dropped.
+ *
+ *   ..... ##### .....
+ *   ....# ..... #....
+ *   ...#. ..... .#...
+ *   ..### ..... ..#..
+ *   .#.## #.... ...#.
+ *   .#..# ##... ##.#.
+ *   #..## ###.. ###.#
+ *   #..## .###. .#..#
+ *   #..## ...## ##..#
+ *   #...# ....# ##..#
+ *   .#..# ..... ##.#.
+ *   .#.## ..... ##.#.
+ *   ..#.. ..... ..#..
+ *   ...#. ..... .#...
+ *   ....# ..... #....
+ *   ..... ##### .....
+ */
+static const uint8_t lcd_splash_char_1[8] = { 0x00, 0x01, 0x02, 0x07, 0x0b, 0x09, 0x13, 0x13 }; /* top-left */
+static const uint8_t lcd_splash_char_2[8] = { 0x1f, 0x00, 0x00, 0x00, 0x10, 0x18, 0x1c, 0x0e }; /* top-mid */
+static const uint8_t lcd_splash_char_3[8] = { 0x00, 0x10, 0x08, 0x04, 0x02, 0x1a, 0x1d, 0x09 }; /* top-right */
+static const uint8_t lcd_splash_char_4[8] = { 0x13, 0x11, 0x09, 0x0b, 0x04, 0x02, 0x01, 0x00 }; /* bottom-left */
+static const uint8_t lcd_splash_char_5[8] = { 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f }; /* bottom-mid */
+static const uint8_t lcd_splash_char_6[8] = { 0x19, 0x19, 0x1a, 0x1a, 0x04, 0x08, 0x10, 0x00 }; /* bottom-right */
 
 /*
  * WS0010 English/Japanese alphanumeric ROM bitmaps for underline synthesis.
