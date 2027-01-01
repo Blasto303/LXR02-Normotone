@@ -1448,7 +1448,8 @@ Port LXR 0.37 to the LXR-02 hardware (STM32F765VIH6). Original LXR: STM32F4 audi
 - Stack top (SP): **0x20080000**
 - DTCM 128KB (not DMA-accessible) + SRAM1 368KB + SRAM2 16KB
 - I-Cache enabled (16KB, ICIALLU invalidate) — Session 13.
-- D-Cache enabled (16KB) with MPU (WT for SRAM, Normal non-cacheable for DMA
+- D-Cache enabled (16KB) with MPU (WBWA non-shareable for
+  SRAM since Jan 2027, WT shareable = uncached before; Normal non-cacheable for DMA
   buffers) — Session 13/S073.
 - DMA buffers live in the `.dma_nocache` linker section, marked Normal
   non-cacheable via MPU region 1 (S073).
