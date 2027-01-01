@@ -153,22 +153,22 @@ static const uint8_t lcd_char_ellipsis[8] = {
  *   ...#. ..... .#...
  *   ..### ..... ..#..
  *   .#.## #.... ...#.
- *   .#.## ##... ##.#.
- *   #..## ###.. ##..#
- *   #..## .###. ##..#
+ *   .#..# ##... ##.#.
+ *   #..## ###.. ###.#
+ *   #..## .###. .#..#
  *   #..## ...## ##..#
- *   #..## ....# ##..#
- *   .#.## ..... ##.#.
+ *   #...# ....# ##..#
+ *   .#..# ..... ##.#.
  *   .#.## ..... ##.#.
  *   ..#.. ..... ..#..
  *   ...#. ..... .#...
  *   ....# ..... #....
  *   ..... ##### .....
  */
-static const uint8_t lcd_splash_char_1[8] = { 0x00, 0x01, 0x02, 0x07, 0x0b, 0x0b, 0x13, 0x13 }; /* top-left */
+static const uint8_t lcd_splash_char_1[8] = { 0x00, 0x01, 0x02, 0x07, 0x0b, 0x09, 0x13, 0x13 }; /* top-left */
 static const uint8_t lcd_splash_char_2[8] = { 0x1f, 0x00, 0x00, 0x00, 0x10, 0x18, 0x1c, 0x0e }; /* top-mid */
-static const uint8_t lcd_splash_char_3[8] = { 0x00, 0x10, 0x08, 0x04, 0x02, 0x1a, 0x19, 0x19 }; /* top-right */
-static const uint8_t lcd_splash_char_4[8] = { 0x13, 0x13, 0x0b, 0x0b, 0x04, 0x02, 0x01, 0x00 }; /* bottom-left */
+static const uint8_t lcd_splash_char_3[8] = { 0x00, 0x10, 0x08, 0x04, 0x02, 0x1a, 0x1d, 0x09 }; /* top-right */
+static const uint8_t lcd_splash_char_4[8] = { 0x13, 0x11, 0x09, 0x0b, 0x04, 0x02, 0x01, 0x00 }; /* bottom-left */
 static const uint8_t lcd_splash_char_5[8] = { 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f }; /* bottom-mid */
 static const uint8_t lcd_splash_char_6[8] = { 0x19, 0x19, 0x1a, 0x1a, 0x04, 0x08, 0x10, 0x00 }; /* bottom-right */
 
