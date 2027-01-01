@@ -26,6 +26,7 @@
 #define MENU_FILTER         1
 #define MENU_WAVEFORM       2
 #define MENU_AUDIO_OUT      3
+#define MENU_CLK_OUT        4   /* co1: PPQ, then a track's triggers */
 #define MENU_SYNC_RATES     5
 #define MENU_LFO_WAVES      6
 #define MENU_RETRIGGER      7
@@ -50,6 +51,12 @@ static const char menuText_glb[]   = "glb";
 /* Each table: [0]=count, [1..n]=entries, 3+1 chars each */
 static const char ppqNames[][4] = {
     {5}, {"1"}, {"4"}, {"8"}, {"16"}, {"32"},
+};
+/* co1: the five PPQ rates, then a track: CLK OUT sends a short trigger on
+ * each of its hits instead of the clock (for an external envelope). */
+static const char clkOutNames[][4] = {
+    {12}, {"1"}, {"4"}, {"8"}, {"16"}, {"32"},
+    {"DR1"}, {"DR2"}, {"DR3"}, {"SNR"}, {"CYM"}, {"CHH"}, {"OHH"},
 };
 static const char midiModes[][4] = {
     {2}, {"trg"}, {"nte"},

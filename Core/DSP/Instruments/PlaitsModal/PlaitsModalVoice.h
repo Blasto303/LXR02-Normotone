@@ -73,6 +73,23 @@ typedef struct {
 	uint8_t baseNote;
 	uint8_t trigger;
 
+	/*
+	 * Coefficients of the last render and the values they came from
+	 * (Normotone CPU): 48 divisions and four exp2f per block, on inputs that
+	 * move only with a pot, a hit, a note or an LFO. k_valid is cleared at
+	 * init and when the strike position changes.
+	 */
+	float k_n;
+	float k_structure;
+	float k_brightness;
+	float k_damping;
+	float cutoff;
+	float mode_g[PLAITS_MODAL_MODES];
+	float mode_rg[PLAITS_MODAL_MODES];
+	float mode_h[PLAITS_MODAL_MODES];
+	float mode_a[PLAITS_MODAL_MODES];
+	uint8_t k_valid;
+
 	/* Shared LXR voice parts. */
 	float vol;
 	float velo;

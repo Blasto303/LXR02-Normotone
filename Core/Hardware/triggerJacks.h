@@ -84,4 +84,7 @@ void trigger_allOff(); // stub, not used
 
 
 
+/* CLK OUT track mode: called for every voice trigger (track 0..6). */
+void triggerJacks_voiceHit(uint8_t track, uint8_t velocity);
+
 #endif /* TRIGGERJACKS_H_ */

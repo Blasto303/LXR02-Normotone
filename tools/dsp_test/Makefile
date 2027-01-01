@@ -26,7 +26,7 @@ NEW_FILTER_SYMS := svf_padeNum svf_padeDen $(FILTER_SYMS)
 fn = $(foreach s,$(1),--func $(s))
 rn = $(foreach s,$(2),--rename $(s)=$(1)$(s))
 
-.PHONY: selftest filter special_tags pack postchain octave mixer \
+.PHONY: selftest filter special_tags pack gap limiter armcost-limiter postchain octave mixer \
         armcheck-filter armcheck-postchain armcheck-mixer clean
 $(GEN):
 	mkdir -p $(GEN)
@@ -61,6 +61,28 @@ pack: | $(GEN)
 	  --rename pack_half=new_pack_half --out $(GEN)/pack_new.c
 	$(HOSTCC) $(HOSTFLAGS) test_pack.c -o build/pack -lm
 	./build/pack
+
+# Dropout concealment of the packer: one late buffer under a kick.
+gap: | $(GEN)
+	$(EX) --src $(ROOT)/Core/Hardware/AudioCodecManager.c \
+	  $(call fn,sampleMix_toS24 pack_frameWord pack_half pack_hold pack_resume pack_keepLast pack_audio_half) \
+	  --out $(GEN)/gap_new.c
+	sed -i '/__asm volatile("dsb"/d' $(GEN)/gap_new.c
+	$(HOSTCC) $(HOSTFLAGS) test_gap.c -o build/gap -lm
+	./build/gap
+
+# Output limiter: ceiling, gain continuity, unity below the ceiling.
+limiter: | $(GEN)
+	$(EX) --src $(ROOT)/Core/DSPAudio/mixer.c --func mixer_outputLimiter \
+	  --out $(GEN)/limiter.c
+	$(HOSTCC) $(HOSTFLAGS) test_limiter.c -o build/limiter -lm
+	./build/limiter
+
+# Instructions of one call on Cortex-M7 code, counted under qemu-arm.
+armcost-limiter: limiter
+	$(ARMCC) $(ARMFLAGS) -include prelude.h -DQEMU_START -nostartfiles --specs=nosys.specs test_limiter.c \
+	  -o build/limiter_arm.elf -lm
+	python3 qemu_count.py build/limiter_arm.elf s q r a
 
 # Step 4 host gate: frozen multi-pass voice chains equal fused helpers.
 postchain: | $(GEN)

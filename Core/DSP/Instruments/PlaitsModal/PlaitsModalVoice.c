@@ -18,6 +18,7 @@
  * modes run on every sample (constant CPU): this is an Advanced type.
  */
 
+#include "plaitsOut.h"
 #include "PlaitsModalVoice.h"
 #include "BufferTools.h"
 #include "modulationNode.h"
@@ -56,6 +57,16 @@ static const float pm_lut_stiffness[65] = {
 	1.048005353e+00f, 1.183990632e+00f, 1.457101344e+00f, 2.000000000e+00f,
 	2.000000000e+00f,
 };
+
+/* a * b + c, one rounding on the M7 (plain on the host bench). */
+#if defined(__arm__)
+#define PM_FMA(a, b, c) __builtin_fmaf((a), (b), (c))
+/* Ends an expression here: -Ofast does not regroup it with the next one. */
+#define PM_KEEP(x)      __asm__ ("" : "+t" (x))
+#else
+#define PM_FMA(a, b, c) ((a) * (b) + (c))
+#define PM_KEEP(x)      ((void)0)
+#endif
 
 static inline float pm_semitones(float s)
 {
@@ -136,6 +147,7 @@ void PlaitsModal_initVoice(PlaitsModalVoice *voice)
 	voice->velo = 1.0f;
 	voice->accent = 1.0f;
 	pm_setPosition(voice, 0.015f);
+	voice->k_valid = 0u;
 	lfo_init(&voice->lfo);
 	slopeEg2_init(&voice->oscVolEg);
 	setDistortionShape(&voice->distortion, 0u);
@@ -185,11 +197,12 @@ void PlaitsModal_calcVoiceSyncBlock(PlaitsModalVoice *voice, int16_t *buf,
 	 */
 	static float exc[OUTPUT_DMA_SIZE];
 	static float out[OUTPUT_DMA_SIZE];
-	float g[PLAITS_MODAL_MODES];
-	float rg[PLAITS_MODAL_MODES];
-	float h[PLAITS_MODAL_MODES];
-	float a[PLAITS_MODAL_MODES];
+	float *const g = voice ? voice->mode_g : 0;
+	float *const rg = voice ? voice->mode_rg : 0;
+	float *const h = voice ? voice->mode_h : 0;
+	float *const a = voice ? voice->mode_a : 0;
 	float n;
+	uint8_t fresh;
 	float f0_hz;
 	float f0;
 	float accent;
@@ -207,13 +220,13 @@ void PlaitsModal_calcVoiceSyncBlock(PlaitsModalVoice *voice, int16_t *buf,
 	    (float)MIDI_DEFAULT_TRIGGER_NOTE +
 	    ((float)voice->fine * (1.0f / 127.0f) - 0.5f);
 	n = (n < 0.0f) ? 0.0f : ((n > 127.0f) ? 127.0f : n);
-	f0_hz = 440.0f * pm_semitones(n - 69.0f);
-	f0 = f0_hz * (1.0f / PM_FS);
 
 	/* Rings' strike position: 0 = Plaits' 0.015, 127 = the middle. */
 	position = 0.015f + voice->position * (0.5f - 0.015f);
-	if (position != voice->amp_position)
+	if (position != voice->amp_position) {
 		pm_setPosition(voice, position);
+		voice->k_valid = 0u;
+	}
 
 	accent = voice->accent;
 	structure = voice->structure_lp;
@@ -222,16 +235,38 @@ void PlaitsModal_calcVoiceSyncBlock(PlaitsModalVoice *voice, int16_t *buf,
 	             (1.0f - voice->brightness);
 	damping = voice->damping + 0.25f * accent * (1.0f - voice->damping);
 
+	fresh = (uint8_t)(!voice->k_valid || n != voice->k_n ||
+	                  structure != voice->k_structure ||
+	                  brightness != voice->k_brightness ||
+	                  damping != voice->k_damping);
+	f0 = 0.0f;
+	if (fresh) {
+		voice->k_valid = 1u;
+		voice->k_n = n;
+		voice->k_structure = structure;
+		voice->k_brightness = brightness;
+		voice->k_damping = damping;
+		f0_hz = 440.0f * pm_semitones(n - 69.0f);
+		f0 = f0_hz * (1.0f / PM_FS);
+	}
+
 	/* Excitation: one impulse through a 2 x f0-relative low-pass. */
 	{
-		const float f = 2.0f * f0;
-		float cutoff = f * pm_semitones((brightness * (2.0f - brightness) -
-		                                 0.5f) * 60.0f);
+		float cutoff;
 		float eg;
 		float er;
 		float eh;
+		float exc_s1 = voice->exc_s1;
+		float exc_s2 = voice->exc_s2;
 
-		cutoff = (cutoff > 0.499f) ? 0.499f : cutoff;
+		if (fresh) {
+			const float f = 2.0f * f0;
+
+			cutoff = f * pm_semitones((brightness * (2.0f - brightness) -
+			                           0.5f) * 60.0f);
+			voice->cutoff = (cutoff > 0.499f) ? 0.499f : cutoff;
+		}
+		cutoff = voice->cutoff;
 		for (i = 0u; i < size; i++)
 			exc[i] = 0.0f;
 		if (voice->trigger) {
@@ -246,20 +281,21 @@ void PlaitsModal_calcVoiceSyncBlock(PlaitsModalVoice *voice, int16_t *buf,
 		er = 1.0f / 1.5f;
 		eh = 1.0f / (1.0f + er * eg + eg * eg);
 		for (i = 0u; i < size; i++) {
-			const float hp = (exc[i] - (er + eg) * voice->exc_s1 -
-			                  voice->exc_s2) * eh;
-			const float bp = eg * hp + voice->exc_s1;
+			const float hp = (exc[i] - (er + eg) * exc_s1 - exc_s2) * eh;
+			const float bp = eg * hp + exc_s1;
 			float lp;
 
-			voice->exc_s1 = eg * hp + bp;
-			lp = eg * bp + voice->exc_s2;
-			voice->exc_s2 = eg * bp + lp;
+			exc_s1 = eg * hp + bp;
+			lp = eg * bp + exc_s2;
+			exc_s2 = eg * bp + lp;
 			exc[i] = lp;
 		}
+		voice->exc_s1 = exc_s1;
+		voice->exc_s2 = exc_s2;
 	}
 
 	/* Resonator::Process coefficients for the 24 modes. */
-	{
+	if (fresh) {
 		float stiffness;
 		float index = structure * 64.0f;
 		int idx = (int)index;
@@ -278,6 +314,7 @@ void PlaitsModal_calcVoiceSyncBlock(PlaitsModalVoice *voice, int16_t *buf,
 		q_sqrt = pm_semitones(damping * 79.7f);
 		q = 500.0f * q_sqrt * q_sqrt;
 		bright *= 1.0f - structure * 0.3f;
+		PM_KEEP(bright);
 		bright *= 1.0f - damping * 0.3f;
 		q_loss = bright * (2.0f - bright) * 0.85f + 0.15f;
 
@@ -300,23 +337,41 @@ void PlaitsModal_calcVoiceSyncBlock(PlaitsModalVoice *voice, int16_t *buf,
 		}
 	}
 
-	/* ResonatorSvf band-pass bank, summed. */
-	for (i = 0u; i < size; i++) {
-		const float s_in = exc[i];
-		float s_out = 0.0f;
+	/*
+	 * ResonatorSvf band-pass bank, summed, two modes per pass over the block
+	 * (Normotone CPU): 11 instructions per mode and sample, 14 before. The
+	 * modes are added in the same order, and PM_FMA fixes the fused steps
+	 * GCC chose for the former loop in the LTO firmware build: bit-identical
+	 * output on the M7.
+	 */
+	_Static_assert((PLAITS_MODAL_MODES & 1) == 0, "modes run in pairs");
+	for (i = 0u; i < size; i++)
+		out[i] = 0.0f;
+	for (m = 0u; m < PLAITS_MODAL_MODES; m += 2u) {
+		const float rg0 = rg[m], rg1 = rg[m + 1u];
+		const float gh0 = g[m] * h[m], gh1 = g[m + 1u] * h[m + 1u];
+		const float gg0 = g[m] + g[m], gg1 = g[m + 1u] + g[m + 1u];
+		const float a0 = a[m], a1 = a[m + 1u];
+		float s10 = voice->mode_s1[m], s11 = voice->mode_s1[m + 1u];
+		float s20 = voice->mode_s2[m], s21 = voice->mode_s2[m + 1u];
 
-		for (m = 0u; m < PLAITS_MODAL_MODES; m++) {
-			const float hp = (s_in - rg[m] * voice->mode_s1[m] -
-			                  voice->mode_s2[m]) * h[m];
-			const float bp = g[m] * hp + voice->mode_s1[m];
-			float lp;
+		for (i = 0u; i < size; i++) {
+			const float s_in = exc[i];
+			const float d0 = PM_FMA(-rg0, s10, s_in) - s20;
+			const float d1 = PM_FMA(-rg1, s11, s_in) - s21;
+			const float bp0 = PM_FMA(gh0, d0, s10);
+			const float bp1 = PM_FMA(gh1, d1, s11);
 
-			voice->mode_s1[m] = g[m] * hp + bp;
-			lp = g[m] * bp + voice->mode_s2[m];
-			voice->mode_s2[m] = g[m] * bp + lp;
-			s_out += a[m] * bp;
+			s10 = PM_FMA(gh0, d0, bp0);
+			s11 = PM_FMA(gh1, d1, bp1);
+			s20 = PM_FMA(gg0, bp0, s20);
+			s21 = PM_FMA(gg1, bp1, s21);
+			out[i] = PM_FMA(a1, bp1, PM_FMA(a0, bp0, out[i]));
 		}
-		out[i] = s_out;
+		voice->mode_s1[m] = s10;
+		voice->mode_s1[m + 1u] = s11;
+		voice->mode_s2[m] = s20;
+		voice->mode_s2[m + 1u] = s21;
 	}
 
 	/* Plaits post-processing for the modal engine: stmlib Limiter, x0.8. */
@@ -330,8 +385,7 @@ void PlaitsModal_calcVoiceSyncBlock(PlaitsModalVoice *voice, int16_t *buf,
 		y = s * ((voice->limiter_peak <= 1.0f) ? 1.0f
 		                                       : 1.0f / voice->limiter_peak);
 		y *= 0.8f * 32767.0f;
-		y = (y > 32767.0f) ? 32767.0f : ((y < -32768.0f) ? -32768.0f : y);
-		buf[i] = (int16_t)y;
+		buf[i] = plaitsOut_toInt16(y);
 	}
 
 	voicePost_drum(buf, voice->ampFilterInput, voice->lastGain,

@@ -48,6 +48,7 @@
 
 #include "mixer.h"
 #include "config.h"
+#include <string.h>
 #include "AudioCodecManager.h"
 #include "CymbalVoice.h"
 #include "DrumVoice.h"
@@ -62,6 +63,7 @@
 #include "presetManager.h"
 /* S074 master bus compressor: final stage of mixer_calcNextSampleBlock(). */
 #include "BusCompressor.h"
+#include "DjFilter.h"
 // TODO DSP_PORT
 // #include "../Hardware/TriggerOut.h"
 //-----------------------------------------------------------------------
@@ -96,6 +98,51 @@ typedef union {
 	float f[2][OUTPUT_DMA_SIZE];
 } mixer_fx_bus_t;
 static INDTCMZ mixer_fx_bus_t mixer_fx_bus;
+
+/*
+ * Normotone plate bus: mono, normalized float (1.0 = int16 full scale), fed
+ * by the DlyVerb plate sends of slots 1..5 (pl2 pl3 pl4 pl5 plh) and handed
+ * to the Effect as io.aux. The send follows the track fader like the FX send
+ * (post mode: fader ignored) and the roll gate. 128 B DTCM + 24 B.
+ */
+static INDTCMZ float mixer_plate_bus[OUTPUT_DMA_SIZE];
+static float mixer_plate_last_gain[6];
+
+static uint8_t mixer_addVoiceToPlateBus(uint8_t slot, uint8_t scene_index,
+		const int16_t *data)
+{
+	const uint8_t send = effects_plateSend(slot);
+	float gain = 0.0f;
+	float last = mixer_plate_last_gain[slot];
+
+	if (send) {
+		/* The same fader laws as the FX send (mixer_faderGains). */
+		const float amount = (float)send * (1.0f / 127.0f);
+		const float fader = slider_vol[slot];
+		const uint8_t mode = scene_getVoiceFaderSetting(scene_index, slot);
+
+		if (mode == MIXER_FADER_POST)
+			gain = amount;
+		else if (mode == MIXER_FADER_XFD)
+			gain = amount * adc_sliderGainMirrored(fader);
+		else if (mode == MIXER_FADER_DW)
+			gain = instrumentManager_runtimeVolume(slot) * fader * sqrtf(amount);
+		else
+			gain = amount * fader;
+		gain *= instrumentManager_gateGain(slot);
+	}
+	mixer_plate_last_gain[slot] = gain;
+	if (gain <= 0.0f && last <= 0.0f)
+		return 0u;
+	{
+		const float k = 1.0f / 32767.0f;
+		const float delta = (gain - last) * (1.0f / (OUTPUT_DMA_SIZE - 1.f));
+
+		for (uint8_t i = 0u; i < OUTPUT_DMA_SIZE; i++)
+			mixer_plate_bus[i] += (float)data[i] * k * (last + (float)i * delta);
+	}
+	return 1u;
+}
 
 /*
  * Last effective per-slot FX send gain at the end of the previous block.
@@ -147,9 +194,61 @@ void mixer_init()
 #endif
 }
 //-----------------------------------------------------------------------
+/*
+ * Silent-voice sleep (Normotone, CPU).
+ *
+ * What: a voice whose rendered block stayed within +-mixer_sleepLevel (-72 dBFS) for
+ * MIXER_SLEEP_BLOCKS consecutive blocks (about 12 ms) is put to sleep: the
+ * mixer skips its DSP and its bus adds until the next trigger wakes it
+ * (instrumentManager_triggerTrack() -> mixer_wakeVoice()). Why: the voice
+ * engines cost the same whether they sound or not (bench: 76 k host
+ * instructions per block with no trigger at all, 77 k with all six playing),
+ * so in a sparse pattern most of the render budget went to silence. The test
+ * is on the output, so a voice that still sounds (long decay, resonant
+ * filter, drone) never sleeps. Context: render loop (foreground) for the
+ * check, trigger path for the wake (single-byte stores).
+ */
+#define MIXER_SLEEP_BLOCKS 16u
+volatile uint8_t mixer_voiceAsleep[6];
+static uint8_t mixer_voiceQuiet[6];
+uint8_t mixer_sleepEnabled = 1u;
+int16_t mixer_sleepLevel = 8;      /* +-8 of 32767: -72 dBFS per voice */
+uint32_t mixer_sleepBlocks[6];     /* blocks skipped per slot (statistics) */   /* 0 only for the host bench comparison */
+
+void mixer_wakeVoice(uint8_t slot)
+{
+	if (slot < 6u) {
+		mixer_voiceQuiet[slot] = 0u;
+		mixer_voiceAsleep[slot] = 0u;
+	}
+}
+
+static void mixer_updateVoiceSleep(uint8_t slot, const int16_t *buf)
+{
+	uint8_t i;
+
+	for (i = 0u; i < OUTPUT_DMA_SIZE; i++) {
+		if (buf[i] > mixer_sleepLevel || buf[i] < -mixer_sleepLevel) {
+			mixer_voiceQuiet[slot] = 0u;
+			return;
+		}
+	}
+	if (++mixer_voiceQuiet[slot] >= MIXER_SLEEP_BLOCKS && mixer_sleepEnabled)
+		mixer_voiceAsleep[slot] = 1u;
+}
+
 void mixer_decimateBlock(const uint8_t voiceNr, int16_t* buffer)
 {
 	uint8_t i;
+	/*
+	 * Full rate (Normotone CPU): every sample would be taken, so the block is
+	 * already the output; only the held sample is kept current for a later
+	 * rate change. Output identical, 32 iterations saved per voice.
+	 */
+	if (mixer_decimation_rate[voiceNr] >= 1.0f) {
+		mixer_voice_samples[voiceNr] = buffer[OUTPUT_DMA_SIZE - 1u];
+		return;
+	}
 	for(i=0;i<OUTPUT_DMA_SIZE;i++)
 	{
 		/* S075: the retired global multiplier (former rate[6]) is gone. */
@@ -434,6 +533,27 @@ static void mixer_addVoiceInt16ToOutput(uint8_t dest,
 	const float inv_size = 1.f / (OUTPUT_DMA_SIZE - 1.f);
 	const float gain_delta = gain - lastGain;
 
+	/* Fader or volume at 0 for the whole block: every sample adds 0. */
+	if (gain == 0.0f && lastGain == 0.0f)
+		return;
+	/* Steady gain, the usual case: the ramp term is 0, same samples. */
+	if (gain_delta == 0.0f && (dest == MIXER_ROUTING_DAC1_STEREO ||
+	                           dest == MIXER_ROUTING_DAC2_STEREO)) {
+		sample_mx_t *l = (dest == MIXER_ROUTING_DAC1_STEREO) ? outL2 : outL;
+		sample_mx_t *r = (dest == MIXER_ROUTING_DAC1_STEREO) ? outR2 : outR;
+
+		for(i=0;i<OUTPUT_DMA_SIZE;i++)
+		{
+			const int16_t s16 = (int16_t)((float)data[i] * gain);
+			const float sm = (float)sampleMix_fromInt16(s16);
+			*l = bufferTool_satAdd32(*l, (sample_mx_t)(sm * panL));
+			l += 2;
+			*r = bufferTool_satAdd32(*r, (sample_mx_t)(sm * panR));
+			r += 2;
+		}
+		return;
+	}
+
 	switch(dest)
 	{
 	case MIXER_ROUTING_DAC1_STEREO:
@@ -648,6 +768,31 @@ static void mixer_addVoiceInt16ToOutputAndFx(uint8_t dest,
 					mixer_fx_bus.mx[0][i], (sample_mx_t)sample);              \
 		}                                                                     \
 	} while (0)
+
+	/* Steady gains into a stereo pair, the usual case: both ramp terms are
+	 * 0, same samples. */
+	if (gain_delta == 0.0f && send_delta == 0.0f && stereo &&
+	    (dest == MIXER_ROUTING_DAC1_STEREO || dest == MIXER_ROUTING_DAC2_STEREO)) {
+		sample_mx_t *l = (dest == MIXER_ROUTING_DAC1_STEREO) ? outL2 : outL;
+		sample_mx_t *r = (dest == MIXER_ROUTING_DAC1_STEREO) ? outR2 : outR;
+
+		for(i=0;i<OUTPUT_DMA_SIZE;i++)
+		{
+			const float x = (float)data[i];
+			const float sm = (float)sampleMix_fromInt16((int16_t)(x * gain));
+			const float sample = x * sendGain * 256.0f;
+
+			mixer_fx_bus.mx[0][i] = bufferTool_satAdd32(
+					mixer_fx_bus.mx[0][i], (sample_mx_t)(sample * panL));
+			mixer_fx_bus.mx[1][i] = bufferTool_satAdd32(
+					mixer_fx_bus.mx[1][i], (sample_mx_t)(sample * panR));
+			*l = bufferTool_satAdd32(*l, (sample_mx_t)(sm * panL));
+			l += 2;
+			*r = bufferTool_satAdd32(*r, (sample_mx_t)(sm * panR));
+			r += 2;
+		}
+		return;
+	}
 
 	switch(dest)
 	{
@@ -872,6 +1017,134 @@ void mixer_calcNextSampleBlockTest(sample_mx_t *output, sample_mx_t *output2)
 //     }
 // }
 //-----------------------------------------------------------------------
+/* dst ducking state (mixer_setDuck). */
+static uint8_t mixer_duckSrc;
+static uint8_t mixer_duckValid;
+static float mixer_duckDepth;
+static float mixer_duckCoef = 0.9f;
+static float mixer_duckEnv;
+static float mixer_duckDry;
+static float mixer_dryLast;                 /* dry share of the last block */
+static sample_mx_t mixer_dryMain[2u * OUTPUT_DMA_SIZE];   /* interleaved */
+
+void mixer_setDuck(uint8_t src, uint8_t depth, uint8_t rel, uint8_t dry)
+{
+	static uint8_t rel_last = 0xFFu;
+
+	mixer_duckSrc = (src <= 6u) ? src : 0u;
+	mixer_duckDry = (float)dry * (1.0f / 127.0f);
+	mixer_duckDepth = (float)depth * (1.0f / 127.0f);
+	if (rel != rel_last) {
+		/* Release 30 ms .. 600 ms: never shorter, or the follower would
+		 * track the kick's own cycles and buzz the other voices. */
+		const float tau = 0.03f * exp2f((float)rel * (4.32f / 127.0f));
+
+		mixer_duckCoef = expf(-((float)OUTPUT_DMA_SIZE / REAL_FS) / tau);
+		rel_last = rel;
+	}
+	mixer_duckValid = 4u;
+}
+
+/*
+ * Output limiter of one stereo pair (Normotone).
+ *
+ * What: -6 dB on the pair, then one gain for both channels that brings the
+ * block's peak down to MIXER_LIM_CEIL when it would pass it, and comes back
+ * to 1 with an 80 ms time constant. Why: six voices, the FX return and the
+ * two pan laws add up to 7 dB over full scale when the kick lands with other
+ * drums, and the 24-bit pack cut those peaks flat. How: the whole block is
+ * known before it plays, so the gain ramps down up to the peak sample; a
+ * sample still over the ceiling during that ramp gets the exact gain that
+ * puts it on the ceiling. No added latency. Below the ceiling the pair is
+ * only scaled. The -6 dB applies to both pairs and every mode, `dst` and
+ * compressor included, so their balance does not move. Its value: over 3,200
+ * bench renders (160 patterns, kit and Plaits, 10 modes, faders 0.8), `dst`
+ * and compressor never reach the limiter, dry reaches it in 27 of 320 (2.0 dB
+ * at worst), delay/reverb in 133 of 320 (3.6 dB at worst, 3 above 3 dB).
+ * Inputs: buf, interleaved S24-scaled int32; gain, the pair's state.
+ * mixer_clipCount counts the blocks that were over full scale before the
+ * -6 dB, those the old output clipped (CPU page, "CLP").
+ */
+#define MIXER_LIM_FS       8388352.0f
+#define MIXER_LIM_TRIM     0.50118723f
+#define MIXER_LIM_CEIL     (0.95f * MIXER_LIM_FS)
+#define MIXER_LIM_RELEASE  0.99097f     /* exp(-0.7255 ms / 80 ms) */
+volatile uint32_t mixer_clipCount;
+static float mixer_limGain[2] = { 1.0f, 1.0f };
+
+static void mixer_outputLimiter(sample_mx_t *buf, float *gain)
+{
+	int32_t peak = 0;
+	int32_t bits = 0;
+	uint32_t at = 0u;
+	uint32_t i;
+	float g = *gain;
+	float target = 1.0f - (1.0f - g) * MIXER_LIM_RELEASE;
+	float top;
+
+	if (target > 0.9999f)
+		target = 1.0f;
+	/*
+	 * bits: every magnitude bit in use. Zero is a silent pair (unused
+	 * output); under 2^23 the pair is under full scale, so after the trim
+	 * it cannot reach the ceiling and the exact peak is not needed.
+	 */
+#pragma GCC unroll 8
+	for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++)
+		bits |= buf[i] ^ (buf[i] >> 31);
+	if (!bits) {
+		*gain = target;
+		return;
+	}
+	if (bits >> 23) {
+		for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++) {
+			const int32_t a = (buf[i] < 0) ? -buf[i] : buf[i];
+
+			if (a > peak) {
+				peak = a;
+				at = i;
+			}
+		}
+		if ((float)peak > MIXER_LIM_FS)
+			mixer_clipCount++;
+		top = (float)peak * MIXER_LIM_TRIM;
+		if (top * target > MIXER_LIM_CEIL)
+			target = MIXER_LIM_CEIL / top;
+	}
+	*gain = target;
+
+	if (target == g) {
+		const float k = g * MIXER_LIM_TRIM;
+
+#pragma GCC unroll 8
+		for (i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++)
+			buf[i] = (sample_mx_t)((float)buf[i] * k);
+		return;
+	}
+	{
+		/* Down: to the peak frame. Up: over the block. */
+		const uint32_t frames = (target < g) ? (at >> 1) + 1u
+		                                     : OUTPUT_DMA_SIZE;
+		const float step = (target - g) * MIXER_LIM_TRIM / (float)frames;
+		const float kEnd = target * MIXER_LIM_TRIM;
+		float k = g * MIXER_LIM_TRIM;
+
+		for (i = 0u; i < OUTPUT_DMA_SIZE; i++) {
+			const float l = (float)buf[2u * i];
+			const float r = (float)buf[2u * i + 1u];
+			const float a = fmaxf(fabsf(l), fabsf(r));
+			float kk;
+
+			k = (i + 1u < frames) ? k + step : kEnd;
+			kk = k;
+			if (a * k > MIXER_LIM_CEIL)
+				kk = MIXER_LIM_CEIL / a;
+			buf[2u * i] = (sample_mx_t)(l * kk);
+			buf[2u * i + 1u] = (sample_mx_t)(r * kk);
+		}
+	}
+}
+
 void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 {
 
@@ -935,12 +1208,18 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 	 */
 	const uint8_t fx_io = effects_activeIoFlags();
 	const uint8_t fx_stereo_in = (uint8_t)((fx_io & EFFECT_IO_STEREO_IN) != 0u);
-	const uint8_t fx_active = (uint8_t)(fx_io != 0u);
+	/* Normotone: a MAIN-insert type gets no FX bus and no sends. */
+	const uint8_t fx_insert = (uint8_t)((fx_io & EFFECT_IO_MAIN_INSERT) != 0u);
+	const uint8_t fx_active = (uint8_t)(fx_io != 0u && !fx_insert);
 	const uint8_t fx_scene = scene_getActiveIndex();
 	const effects_common_runtime_t *fx_common = effects_commonRuntime();
 	const uint8_t fx_route = mixer_checkOutJackAvailable(fx_common->route);
-	if (fx_active)
+	uint8_t plate_used = 0u;
+	if (fx_active) {
 		bufferTool_clearBuffer32(&mixer_fx_bus.mx[0][0], OUTPUT_DMA_SIZE * 2);
+		for (uint8_t i = 0u; i < OUTPUT_DMA_SIZE; i++)
+			mixer_plate_bus[i] = 0.0f;
+	}
 
 	// //---------------------------------------
 	// // TEST BLOCK - Calc and add test sine tone
@@ -969,13 +1248,42 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 	 * drums, one snare, one cymbal, and one hihat without changing mixer-owned
 	 * output behavior.
 	 */
+	/*
+	 * dst ducking: the gain of the five other voices for this block, from
+	 * the source voice's envelope (peak, instant attack, release coefficient).
+	 * -12 dBFS on the source gives the full depth.
+	 */
+	uint8_t duckSlot = 0xFFu;
+	float duckGain = 1.0f;
+	uint8_t dryUsed = 0u;
+
+	if (mixer_duckValid) {
+		mixer_duckValid--;
+		if (mixer_duckSrc)
+			duckSlot = (uint8_t)(mixer_duckSrc - 1u);
+	}
+	mixer_duckEnv *= mixer_duckCoef;
+	if (duckSlot < 6u) {
+		float x = mixer_duckEnv * (1.0f / 8192.0f);
+
+		x = (x > 1.0f) ? 1.0f : x;
+		duckGain = 1.0f - mixer_duckDepth * x;
+	} else {
+		mixer_duckEnv = 0.0f;
+	}
 	for(uint8_t slot=0u; slot<6u; slot++)
 	{
 		uint8_t pan;
 		float voiceGain;
 		float sendGain;
+		/* Silent-voice sleep: a sleeping voice adds nothing to any bus. */
+		if (mixer_voiceAsleep[slot]) {
+			mixer_sleepBlocks[slot]++;
+			continue;
+		}
 		instrumentManager_calcSlotSyncBlock(slot, sampleData, OUTPUT_DMA_SIZE);
 		mixer_decimateBlock(slot,sampleData);
+		mixer_updateVoiceSleep(slot, sampleData);
 		/*
 		 * sampleData is the decimated, pre-volume voice block. The fader mode
 		 * creates parallel dry/send gains: PRE scales both, POST scales only the
@@ -989,7 +1297,37 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 		 */
 		mixer_faderGains(slot, preset_getSlotPlayedScene(slot),
 				&voiceGain, &sendGain);
+		if (duckSlot < 6u) {
+			if (slot == duckSlot) {
+				int32_t pk = 0;
+
+				for (uint8_t i = 0u; i < OUTPUT_DMA_SIZE; i++) {
+					const int32_t a = (sampleData[i] < 0) ? -sampleData[i]
+					                                      : sampleData[i];
+					pk = (a > pk) ? a : pk;
+				}
+				if ((float)pk * voiceGain > mixer_duckEnv)
+					mixer_duckEnv = (float)pk * voiceGain;
+			} else {
+				voiceGain *= duckGain;
+				sendGain *= duckGain;
+			}
+		}
 		pan = instrumentManager_runtimePan(slot);
+		/*
+		 * dst `dry`: the source voice is split; (1 - dry) goes the normal
+		 * way through the MAIN insert, dry goes to mixer_dryMain and joins
+		 * MAIN after the insert. The ramps keep the gains continuous.
+		 */
+		float mainGain = voiceGain;
+		float mainLast = mixer_voice_last_gain[slot];
+		const uint8_t dryHere = (uint8_t)(duckSlot < 6u && slot == duckSlot &&
+				(mixer_duckDry > 0.0f || mixer_dryLast > 0.0f));
+
+		if (dryHere) {
+			mainGain = voiceGain * (1.0f - mixer_duckDry);
+			mainLast = mixer_voice_last_gain[slot] * (1.0f - mixer_dryLast);
+		}
 		/*
 		 * One-pass dry + send when the send is active (S073 Step 5).
 		 *
@@ -1010,16 +1348,35 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 		if (fx_active && (sendGain > 0.0f || mixer_send_last_gain[slot] > 0.0f))
 			mixer_addVoiceInt16ToOutputAndFx(effectiveRouting[slot],
 					squareRootLut[127-pan], squareRootLut[pan],
-					sampleData, voiceGain, mixer_voice_last_gain[slot],
+					sampleData, mainGain, mainLast,
 					sendGain, mixer_send_last_gain[slot], fx_stereo_in,
 					&output[pos],&output[pos+1],&output2[pos],&output2[pos+1]);
 		else
 			mixer_addVoiceInt16ToOutput(effectiveRouting[slot],
 					squareRootLut[127-pan], squareRootLut[pan],
-					sampleData, voiceGain, mixer_voice_last_gain[slot],
+					sampleData, mainGain, mainLast,
 					&output[pos],&output[pos+1],&output2[pos],&output2[pos+1]);
+		if (dryHere) {
+			if (!dryUsed) {
+				memset(mixer_dryMain, 0, sizeof(mixer_dryMain));
+				dryUsed = 1u;
+			}
+			/* OUT 2 (outL/outR) is outside the insert: write it as usual. */
+			mixer_addVoiceInt16ToOutput(effectiveRouting[slot],
+					squareRootLut[127-pan], squareRootLut[pan],
+					sampleData, voiceGain * mixer_duckDry,
+					mixer_voice_last_gain[slot] * mixer_dryLast,
+					&output[pos],&output[pos+1],
+					&mixer_dryMain[0],&mixer_dryMain[1]);
+			mixer_dryLast = mixer_duckDry;
+		} else if (slot == duckSlot) {
+			mixer_dryLast = 0.0f;
+		}
 		mixer_voice_last_gain[slot] = voiceGain;
 		mixer_send_last_gain[slot] = sendGain;
+		if (fx_active && slot != 0u)
+			plate_used |= mixer_addVoiceToPlateBus(slot,
+					preset_getSlotPlayedScene(slot), sampleData);
 	}
 
 	if (fx_active) {
@@ -1054,6 +1411,7 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 		io.frames = OUTPUT_DMA_SIZE;
 		io.channels = fx_channels_in;
 		io.share = &share;
+		io.aux = plate_used ? mixer_plate_bus : 0;
 		effects_process(&io);
 
 		/*
@@ -1108,6 +1466,46 @@ void mixer_calcNextSampleBlock(sample_mx_t* output,sample_mx_t* output2)
 	 * Output: only the selected buffer is compressed in place.
 	 * Affiliate: BusCompressor.h and voiceControl_triggerNow().
 	 */
+	/*
+	 * Normotone MAIN insert (`dst`): MAIN (St1 = output2) goes through the
+	 * Effect in place, after every voice, before the compressor. The
+	 * Effect's own mix row is the dry/wet; `vol` scales the result.
+	 */
+	if (fx_insert) {
+		const float inv_mx = 1.0f / 8388352.0f;
+		const float g = fx_common->level * 8388352.0f;
+		fx_share_t share;
+		effect_io_t io;
+
+		for (uint8_t i = 0u; i < OUTPUT_DMA_SIZE; i++) {
+			mixer_fx_bus.f[0][i] = (float)output2[pos + 2u * i] * inv_mx;
+			mixer_fx_bus.f[1][i] = (float)output2[pos + 2u * i + 1u] * inv_mx;
+		}
+		fxbuf_effectShare(&share);
+		io.l = mixer_fx_bus.f[0];
+		io.r = mixer_fx_bus.f[1];
+		io.frames = OUTPUT_DMA_SIZE;
+		io.channels = 2u;
+		io.share = &share;
+		io.aux = 0;
+		effects_process(&io);
+		for (uint8_t i = 0u; i < OUTPUT_DMA_SIZE; i++) {
+			output2[pos + 2u * i] = (sample_mx_t)(mixer_fx_bus.f[0][i] * g);
+			output2[pos + 2u * i + 1u] = (sample_mx_t)(mixer_fx_bus.f[1][i] * g);
+		}
+	}
+
+	/* dst `dry`: the dry share of the source voice joins MAIN here. */
+	if (dryUsed) {
+		for (uint8_t i = 0u; i < 2u * OUTPUT_DMA_SIZE; i++)
+			output2[pos + i] = bufferTool_satAdd32(output2[pos + i],
+			                                       mixer_dryMain[i]);
+	}
 	busComp_processBlock(&output2[pos], &output[pos], fx_scene);
+	/* PERF pot 4: DJ filter on the whole machine, last in the chain. */
+	djFilter_processBlock(&output2[pos], &output[pos]);
+	/* -6 dB and limiter, the last stage before the 24-bit pack. */
+	mixer_outputLimiter(&output2[pos], &mixer_limGain[0]);
+	mixer_outputLimiter(&output[pos], &mixer_limGain[1]);
 
 }

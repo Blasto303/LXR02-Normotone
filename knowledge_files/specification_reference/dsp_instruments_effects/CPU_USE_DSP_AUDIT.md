@@ -232,7 +232,7 @@ threshold, unchanged.
 | ITCM for the filter or distortion | Tried in Session 023. Measured worse, because the forced out-of-line call costs more than it saves once I-cache is on. |
 | Filter state kept in locals | GCC already keeps `s1/s2/zi` and the oscillator phase in registers across the loop and writes them back once. |
 | Skip `SVF_recalcFreq()` when f is unchanged | About 0.1 % (six `fastTan` per block). Not worth the state. |
-| Write-back instead of write-through SRAM cache | Hot loops keep state in registers, so the gain is small, while the coherency and ownership review would be large. |
+| Write-back instead of write-through SRAM cache | Done (Jan 2027). The former region was shareable, which the Cortex-M7 does not cache: SRAM had no D-cache at all. See `clocks.c`, MPU region 0. |
 | Voice runtime slots in DTCM | Free DTCM is the reserved FX arena under `STORAGE_SRAM_MANIFEST.md` policy. |
 | Morph "skip unchanged value" cache | A listed Failed Approach (Session 16): it skipped required DSP restores. |
 | Larger `OUTPUT_DMA_SIZE` (control block) | Envelope and LFO increments are per block, so every decay time would change. It also breaks the LXR-master cadence rule. |
