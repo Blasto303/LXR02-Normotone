@@ -83,6 +83,21 @@ static double now_us(void)
 static sample_mx_t outA[64] __attribute__((aligned(16)));
 static sample_mx_t outB[64] __attribute__((aligned(16)));
 
+/* BENCH_MAIN=1: cables in MAIN, so St1 voices reach DAC1 (outB), where the
+ * `dst` insert and the bus compressor work. Without it the simulated jack
+ * detect sends them to OUT2, past both. */
+static void main_jack(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = getenv("BENCH_MAIN") != NULL;
+    if (on) {
+        mixer_setOutJackDetectPD(1u, 1u);
+        mixer_setOutJackDetectPB(0u, 0u);
+    }
+}
+
 /* Render `blocks` blocks, retriggering the voices in `mask` every 24. */
 static int cmpd(const void *a, const void *b)
 {
@@ -175,6 +190,7 @@ static void run_pattern(uint8_t sc, int blocks)
             }
         }
         voiceControl_processPending();
+        main_jack();
         mixer_calcNextSampleBlock(outA, outB);
         if (dump) { fwrite(outA, sizeof(outA[0]), 64, dump); fwrite(outB, sizeof(outB[0]), 64, dump); }
         loop_pass();
@@ -682,6 +698,8 @@ int main(int argc, char **argv)
         }
         if (getenv("BENCH_COMP"))
             scene_setBusCompSetting(sc, SCENE_BUS_COMP_AMOUNT, (uint8_t)atoi(getenv("BENCH_COMP")));
+        if (getenv("BENCH_COMPOFF"))
+            scene_setBusCompSetting(sc, SCENE_BUS_COMP_MODE, SCENE_BUS_COMP_MODE_OFF);
         if (getenv("BENCH_COMPT"))
             scene_setBusCompSetting(sc, SCENE_BUS_COMP_TIME, (uint8_t)atoi(getenv("BENCH_COMPT")));
         if (!atoi(argv[5])) {
@@ -691,6 +709,31 @@ int main(int argc, char **argv)
             (void)scene_commitEffectRecord(sc, &off);
             effects_activateScene(sc);
             settle();
+        }
+        /*
+         * Solo mode: `... <scene> <fx> solo <mask> [period] [offset]` triggers
+         * DRUM1 every `period` blocks and the voices of `mask` `offset` blocks
+         * later (with BENCH_SLIDERS at 0 for them: heard only if they disturb
+         * the kick). mask 0 is the reference render.
+         */
+        if (argc > 7 && !strcmp(argv[6], "solo")) {
+            const uint8_t others = (uint8_t)strtol(argv[7], NULL, 0);
+            const int period = (argc > 8) ? atoi(argv[8]) : 636;
+            const int offset = (argc > 9) ? atoi(argv[9]) : 159;
+            int b;
+
+            for (b = 0; b < blocks; b++) {
+                for (v = 0; v < 7; v++)
+                    if ((v == 0 && b % period == 0) ||
+                        (v && (others & (1u << v)) && b % period == offset))
+                        voiceControl_noteOn(v, 60, 127);
+                voiceControl_processPending();
+                main_jack();
+                mixer_calcNextSampleBlock(outA, outB);
+                if (dump) { fwrite(outA, sizeof(outA[0]), 64, dump); fwrite(outB, sizeof(outB[0]), 64, dump); }
+                loop_pass();
+            }
+            return 0;
         }
         if (argc > 6 && !strcmp(argv[6], "pat")) {
             extern uint32_t mixer_sleepBlocks[6];

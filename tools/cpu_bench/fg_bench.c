@@ -25,6 +25,10 @@
 #include <valgrind/callgrind.h>
 #include "filesystem.h"
 #include "SceneData.h"
+#include "plaitsMode.h"
+#include "liveMode.h"
+#include "EffectsManager.h"
+#include "PatternData.h"
 #include "BankData.h"
 #include "InstrumentManager.h"
 #include "EffectsManager.h"
@@ -60,6 +64,7 @@ extern void screensaver_check(void);
 #define TIM3_SR (*((volatile uint32_t *)0x40000410UL))
 
 static sample_mx_t outA[64], outB[64];
+static FILE *fg_dump;
 
 /* ---- one wrapper per category (callgrind inclusive counts) ---- */
 #define W(name, body) __attribute__((noinline)) static void name(void) { body; }
@@ -275,6 +280,35 @@ int main(int argc, char **argv)
     }
     if (getenv("FG_PRIME"))      /* NUM mode global prime 0..31 */
         pat_setGenPrime(scene_getActiveIndex(), (uint8_t)atoi(getenv("FG_PRIME")));
+    /*
+     * Mute A/B with the real sequencer. FG_PLAITS=1: Plaits mode. FG_FXOFF=1:
+     * Effect off. FG_CLEAR=mask: those tracks lose every step (reference).
+     * FG_MUTE=mask: those tracks are muted. FG_DUMP=file: MAIN + OUT2 render.
+     */
+    if (getenv("FG_PLAITS")) {
+        int g;
+        while (!plaitsMode_service()) {}
+        live_plaitsToggle();
+        for (g = 0; g < 50; g++) { live_service(); settle(); }
+    }
+    if (getenv("FG_FXOFF")) {
+        static effect_record_t off;
+        off = *scene_effectConst(scene_getActiveIndex());
+        off.type = EFFECT_TYPE_OFF;
+        (void)scene_commitEffectRecord(scene_getActiveIndex(), &off);
+        effects_activateScene(scene_getActiveIndex());
+        settle();
+    }
+    for (v = 0; v < 7; v++) {
+        int k;
+        if (getenv("FG_CLEAR") && (strtol(getenv("FG_CLEAR"), NULL, 0) >> v) & 1)
+            for (k = 0; k < 128; k++)
+                pat_setStepActive(scene_getActiveIndex(), v, (uint8_t)k, 0u);
+        if (getenv("FG_MUTE") && (strtol(getenv("FG_MUTE"), NULL, 0) >> v) & 1)
+            seq_setMute(v, 1u);
+    }
+    if (getenv("FG_DUMP"))
+        fg_dump = fopen(getenv("FG_DUMP"), "wb");
     /* PERF page, transport running. */
     ev_press(BUT_MODE2); ev_release(BUT_MODE2);
     seq_setRunning(1);
@@ -351,7 +385,15 @@ int main(int argc, char **argv)
             if (us - last_block >= 725 && !getenv("FG_NORENDER")) {
                 last_block = us;
                 ctl_render();
+                if (fg_dump) {      /* cables in MAIN only */
+                    mixer_setOutJackDetectPD(1u, 1u);
+                    mixer_setOutJackDetectPB(0u, 0u);
+                }
                 rnd_block();   /* render, timed per block */
+                if (fg_dump) {
+                    fwrite(outA, sizeof(outA[0]), 64, fg_dump);
+                    fwrite(outB, sizeof(outB[0]), 64, fg_dump);
+                }
             }
         }
         sim_advance(50);

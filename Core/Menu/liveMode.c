@@ -984,6 +984,7 @@ void live_cpuPageOpen(void)
     if (live_page == 1u)
         live_kitPageClose();
     live_page = 4u;
+    prof_audioFaultsReset();
     menu_repaintAll();
 }
 

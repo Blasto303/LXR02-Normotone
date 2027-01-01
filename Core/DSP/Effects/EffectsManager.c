@@ -1943,6 +1943,14 @@ uint8_t effects_changeType(uint8_t scene_index, effect_type_id_t type)
     return changed;
 }
 
+/* Inputs of the last full row scan (effects_service() fast path). */
+static struct {
+    const effect_registry_entry_t *entry;
+    fx_share_t share;
+    uint8_t normal[EFFECT_PARAM_COUNT];
+    uint8_t valid;
+} effects_scan;
+
 void effects_service(void)
 {
     const effect_record_t *record =
@@ -1955,6 +1963,7 @@ void effects_service(void)
     uint8_t active_step;
     uint8_t index;
     const effect_seq_step_t *step;
+    uint8_t clean;
 
     /* Full descriptor rescan avoids requiring every retained writer to notify. */
     if (!record || !entry)
@@ -1991,6 +2000,21 @@ void effects_service(void)
     morph = 0u;
     lfo_mask = effects_lfoTargetMask();
     fxbuf_effectShare(&share);
+    /*
+     * Nothing moved (Normotone CPU): no overlay, lock or LFO, and the rows,
+     * the type and the buffer share are those of the last full scan, itself
+     * made with no overlay. Every row would resolve to last_applied[] again,
+     * so the scan (about 45 rows) is skipped. Same values at the same block.
+     */
+    clean = (uint8_t)(effects_automation.active == 0u && lfo_mask == 0u && !step);
+    if (clean && effects_scan.valid && !effects_state.force_all &&
+        effects_scan.entry == entry &&
+        effects_scan.share.base == share.base &&
+        effects_scan.share.offset == share.offset &&
+        effects_scan.share.bytes == share.bytes &&
+        memcmp(effects_scan.normal, record->normal,
+               sizeof(effects_scan.normal)) == 0)
+        return;
     for (index = 0u; index < entry->descriptor_count; index++) {
         const effect_param_descriptor_t *descriptor =
             &entry->descriptors[index];
@@ -2042,6 +2066,10 @@ void effects_service(void)
             entry->ops->write_param(effects_runtimeMember(), index, value);
     }
     effects_state.force_all = 0u;
+    effects_scan.valid = clean;
+    effects_scan.entry = entry;
+    effects_scan.share = share;
+    memcpy(effects_scan.normal, record->normal, sizeof(effects_scan.normal));
 }
 
 void effects_process(effect_io_t *io)

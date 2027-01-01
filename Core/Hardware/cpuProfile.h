@@ -54,8 +54,11 @@ void prof_addSub(uint8_t id, uint32_t cycles);
 /* Main loop, once per pass: closes a 1 s window into the snapshot. */
 void prof_service(void);
 
-/* Snapshot access for the CPU page: entries 0 = all ISRs, 1 = foreground
- * services (render excluded), then every id. */
+/* "GAP" (audio dropouts) and "CLP" (blocks over full scale) restart from 0:
+ * called when the CPU page opens. */
+void prof_audioFaultsReset(void);
+/* Snapshot access for the CPU page: entries 0 = audio faults (GAP, CLP),
+ * 1 = all ISRs, 2 = foreground services (render excluded), then every id. */
 uint8_t prof_entryCount(void);
 void prof_formatEntry(uint8_t entry, char row[16]);
 /* Increments at every new snapshot (once per second). */

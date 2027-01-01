@@ -143,14 +143,18 @@ void sysclk_init(void)
     ** 4KB (.dma_nocache linker section). The rest is general data + stack.
     ** DTCM (0x20000000) bypasses cache by hardware — no MPU region needed.
     **
-    ** Region 0: All internal SRAM — Normal, Write-Through No-Write-Allocate.
-    **   CPU writes go to both cache and memory, so DMA always sees them.
-    **   SIZE=19 → 2^(19+1) = 1MB, base 0x20000000, covers 0x20000000–0x20100000.
-    **   This spans DTCM + SRAM1 + SRAM2. DTCM is accessed via the TCM
-    **   interface (not AHB), so the cache controller never sees DTCM
-    **   accesses regardless of MPU attributes — marking it WT is harmless.
-    **   The 1MB region overshoots physical RAM; unmapped addresses would
-    **   bus-fault on access regardless of caching.
+    ** Region 0: All internal SRAM — Normal, Write-Back Write-Allocate,
+    **   not shareable (Normotone CPU).
+    **   It was Write-Through with the shareable bit set. The Cortex-M7 does not
+    **   cache shareable memory (CACR.SIWT = 0, its reset value), so every voice,
+    **   Scene and stack access went to SRAM and the D-cache served flash only.
+    **   Write-Back and not Write-Through: Write-Through is hit by the core's
+    **   data corruption erratum (Arm 1259864, ST ES0334 2.1.1, r1p0).
+    **   No cache maintenance is needed: the only DMA buffers (I2S TX, ADC) are
+    **   in Region 1; SD, LCD and USB move their data with the CPU. A new DMA
+    **   buffer must go in .dma_nocache.
+    **   SIZE=18 -> 2^(18+1) = 512KB, 0x20000000-0x2007FFFF: DTCM (never cached,
+    **   whatever its attributes), SRAM1 and SRAM2 (stack).
     **
     ** Region 1: DMA buffers (first 4KB of SRAM1) — Normal, non-cacheable
     **   (S073 Step 3b; Strongly-Ordered before). SIZE=11 → 4KB,
@@ -175,15 +179,12 @@ void sysclk_init(void)
         __asm volatile("dmb");
         MPU_CTRL = 0;
 
-        /* Region 0: All internal SRAM — Normal, Write-Through, No Write-Allocate
-        ** TEX=0 C=1 B=0 S=1 → Normal WT, shareable
-        ** AP=011 → full access.  XN=0.
-        ** RASR: XN=0, AP=011(bits[26:24]), TEX=000(bits[21:19]),
-        **       S=1(bit18), C=1(bit17), B=0(bit16),
-        **       SRD=0x00(bits[15:8]), SIZE=19(bits[5:1]), ENABLE=1(bit0) */
+        /* Region 0: TEX=001 C=1 B=1 S=0 -> Normal, Write-Back, Write-Allocate,
+        ** not shareable. AP=011 full access, XN=0, SIZE=18 (512KB). */
         MPU_RNR  = 0;
         MPU_RBAR = 0x20000000UL;
-        MPU_RASR = (3UL << 24) | (1UL << 18) | (1UL << 17) | (19UL << 1) | 1UL;
+        MPU_RASR = (3UL << 24) | (1UL << 19) | (1UL << 17) | (1UL << 16) |
+                   (18UL << 1) | 1UL;
 
         /*
          * Region 1: DMA buffers (4KB) — Normal, non-cacheable (S073 Step 3b).
